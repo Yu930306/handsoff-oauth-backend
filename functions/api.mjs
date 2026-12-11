@@ -404,6 +404,44 @@ async function handleAuthStart(request, env, origin) {
   return json({ ok: true, authorizeUrl, state, expiresInSec: CLAIM_TTL_SEC });
 }
 
+async function handleAuthInstall(request, env, origin) {
+  const store = env.OAUTH_STORE;
+  const url = new URL(request.url);
+  const shop = normalizeShop(url.searchParams.get('shop'));
+  if (!shop) {
+    return new Response(
+      '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>HandsOff</title></head>' +
+        '<body style="font-family:system-ui,sans-serif;max-width:560px;margin:64px auto;padding:0 20px;color:#222">' +
+        '<h1>HandsOff</h1><p>Open HandsOff from your Shopify admin, or use the desktop install wizard to connect your store.</p></body></html>',
+      { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } },
+    );
+  }
+  if (!(await checkRateLimit(store, `install:${shop}`, 30, 3600))) {
+    return json({ ok: false, code: 'RATE_LIMITED', reason: 'Too many install attempts for this shop. Try again later.' }, 429);
+  }
+  const state = await saveState(store, { shop, wizardCallback: 'appstore' });
+  const authorizeUrl = buildAuthorizeUrl({
+    shop,
+    clientId: requireEnv(env, 'SHOPIFY_CLIENT_ID'),
+    redirectUri: `${origin}/auth/callback`,
+    scopes: REQUIRED_SCOPES,
+    state,
+  });
+  return new Response(null, { status: 302, headers: { Location: authorizeUrl } });
+}
+
+function authDonePage(shop) {
+  const safeShop = escapeHtml(shop ?? '');
+  return new Response(
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>HandsOff installed</title>` +
+      `<style>body{font-family:system-ui,sans-serif;max-width:560px;margin:64px auto;padding:0 20px;color:#222}h1{font-size:22px}</style>` +
+      `</head><body><h1>HandsOff is connected ✓</h1>` +
+      `<p>Your store <b>${safeShop}</b> authorized HandsOff. To finish setup, open the HandsOff install wizard on your computer — it picks up this authorization automatically.</p>` +
+      `<p>You can close this tab.</p></body></html>`,
+    { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } },
+  );
+}
+
 async function handleAuthCallback(request, env) {
   const store = env.OAUTH_STORE;
   const url = new URL(request.url);
@@ -457,6 +495,11 @@ async function handleAuthCallback(request, env) {
     accessToken: exchanged.accessToken,
     scope: exchanged.scope,
   });
+  if (rec.wizardCallback === 'appstore') {
+    const done = new URL('/auth/done', new URL(request.url).origin);
+    done.searchParams.set('shop', shop);
+    return new Response(null, { status: 302, headers: { Location: done.toString() } });
+  }
   const back = new URL(rec.wizardCallback);
   back.searchParams.set('claim', claim);
   back.searchParams.set('shop', shop);
@@ -513,6 +556,12 @@ export async function handleFetch(request, env) {
       });
     }
     if (method === 'GET' && pathname === '/health') return json({ ok: true });
+    if (method === 'GET' && pathname === '/auth/install') {
+      return handleAuthInstall(request, env, url.origin);
+    }
+    if (method === 'GET' && pathname === '/auth/done') {
+      return authDonePage(url.searchParams.get('shop'));
+    }
     if (method === 'POST' && pathname === '/auth/start') {
       return handleAuthStart(request, env, url.origin);
     }
