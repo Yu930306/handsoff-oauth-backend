@@ -122,6 +122,50 @@ export async function validateWebhookHmac(rawBody, hmacHeader, clientSecret) {
   return timingSafeEqual(expected, hmacHeader);
 }
 
+function b64urlDecodeToBytes(str) {
+  const bin = atob(String(str).replace(/-/g, '+').replace(/_/g, '/'));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function b64ToB64url(s) {
+  return s.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+// Shopify session tokens are HS256 JWTs signed with the app's client
+// secret. Verify the signature, expiry, audience (= client id) and that
+// the destination is a real *.myshopify.com shop. Returns { shop } or
+// null. The secret is only ever read from the environment.
+export async function verifySessionToken(token, clientSecret, clientId) {
+  if (typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [h, p, s] = parts;
+  let header, payload;
+  try {
+    header = JSON.parse(new TextDecoder().decode(b64urlDecodeToBytes(h)));
+    payload = JSON.parse(new TextDecoder().decode(b64urlDecodeToBytes(p)));
+  } catch {
+    return null;
+  }
+  if (!header || header.alg !== 'HS256' || !payload || typeof payload !== 'object') return null;
+  const expected = b64ToB64url(await hmacSha256Base64(clientSecret, `${h}.${p}`));
+  if (!timingSafeEqual(expected, s.replace(/=+$/, ''))) return null;
+  const now = Math.floor(Date.now() / 1000);
+  if (typeof payload.exp !== 'number' || payload.exp <= now) return null;
+  if (typeof payload.nbf === 'number' && payload.nbf > now + 10) return null;
+  if (payload.aud !== clientId) return null;
+  let shop = null;
+  try {
+    shop = normalizeShop(new URL(String(payload.dest ?? '')).hostname);
+  } catch {
+    return null;
+  }
+  if (!shop) return null;
+  return { shop };
+}
+
 async function postAccessToken(shop, body) {
   const res = await fetch(`https://${shop}/admin/oauth/access_token`, {
     method: 'POST',
@@ -418,6 +462,14 @@ async function handleAuthInstall(request, env, origin) {
   const store = env.OAUTH_STORE;
   const url = new URL(request.url);
   const shop = normalizeShop(url.searchParams.get('shop'));
+  // Genuine embedded opens from Shopify admin always carry embedded=1
+  // (first loads also carry an id_token). Serve the App Bridge page for
+  // those; every other hit keeps the OAuth gateway behavior below. A
+  // bare `host` param is NOT enough: Shopify's pre-install grant flow
+  // also lands here with shop+host and must still 302 to authorize.
+  if (shop && (url.searchParams.get('embedded') === '1' || url.searchParams.get('id_token'))) {
+    return embeddedAppPage({ shop, clientId: requireEnv(env, 'SHOPIFY_CLIENT_ID') });
+  }
   if (!shop) {
     return new Response(
       '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>HandsOff</title></head>' +
@@ -443,6 +495,45 @@ async function handleAuthInstall(request, env, origin) {
     state,
   });
   return new Response(null, { status: 302, headers: { Location: authorizeUrl } });
+}
+
+// Minimal embedded app page for Shopify's "embedded app" review check:
+// loads the latest App Bridge from Shopify's CDN, fetches a session
+// token through it, and presents it to /auth/session-check. The user
+// only ever sees one plain status sentence.
+function embeddedAppPage({ shop, clientId }) {
+  const safeShop = escapeHtml(shop);
+  const safeKey = escapeHtml(clientId);
+  return new Response(
+    `<!doctype html><html lang="en"><head><meta charset="utf-8">` +
+      `<meta name="shopify-api-key" content="${safeKey}">` +
+      `<title>HandsOff</title>` +
+      `<script src="https://cdn.shopify.com/shopifycloud/app-bridge.js"></script>` +
+      `<style>body{font-family:system-ui,sans-serif;max-width:560px;margin:64px auto;padding:0 20px;color:#222}h1{font-size:22px}</style>` +
+      `</head><body><h1>HandsOff</h1>` +
+      `<p id="status">Checking your connection…</p>` +
+      `<script>(async function(){var el=document.getElementById('status');` +
+      `function fail(){el.textContent='We could not verify this session. Please reopen HandsOff from your Shopify admin.';}` +
+      `try{var token=await window.shopify.id_token();` +
+      `var res=await fetch('/auth/session-check',{headers:{Authorization:'Bearer '+token}});` +
+      `if(res.ok){el.textContent='HandsOff is connected to ${safeShop}. To finish setup or manage your store automations, open the HandsOff app on your computer.';}else{fail();}` +
+      `}catch(e){fail();}})();</script>` +
+      `</body></html>`,
+    { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } },
+  );
+}
+
+async function handleSessionCheck(request, env) {
+  const auth = request.headers.get('Authorization') ?? '';
+  const m = /^Bearer\s+(\S+)$/i.exec(auth.trim());
+  if (!m) return json({ ok: false, code: 'NO_TOKEN' }, 401);
+  const verified = await verifySessionToken(
+    m[1],
+    requireEnv(env, 'SHOPIFY_CLIENT_SECRET'),
+    requireEnv(env, 'SHOPIFY_CLIENT_ID'),
+  );
+  if (!verified) return json({ ok: false, code: 'BAD_TOKEN' }, 401);
+  return json({ ok: true, shop: verified.shop });
 }
 
 function authDonePage(shop) {
@@ -581,6 +672,9 @@ export async function handleFetch(request, env) {
     }
     if (method === 'GET' && pathname === '/auth/done') {
       return authDonePage(url.searchParams.get('shop'));
+    }
+    if (method === 'GET' && pathname === '/auth/session-check') {
+      return handleSessionCheck(request, env);
     }
     if (method === 'POST' && pathname === '/auth/start') {
       return handleAuthStart(request, env, url.origin);
