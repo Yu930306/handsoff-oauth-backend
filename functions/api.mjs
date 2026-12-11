@@ -288,6 +288,16 @@ export async function claimOnce(kv, encKeyB64, claim, shop) {
   return { accessToken, scope: rec.scope ?? '' };
 }
 
+export async function saveInstallRecord(kv, encKeyB64, { shop, accessToken, scope }) {
+  const enc = await encryptToken(encKeyB64, accessToken);
+  await kv.put(`install:${shop}`, JSON.stringify({ shop, enc, scope, installedAt: Date.now() }));
+}
+
+export async function hasInstallRecord(kv, shop) {
+  const raw = await kv.get(`install:${shop}`);
+  return !!raw;
+}
+
 export async function checkRateLimit(kv, key, limit, windowSec) {
   const k = `rl:${key}`;
   const cur = Number((await kv.get(k)) ?? '0');
@@ -419,6 +429,11 @@ async function handleAuthInstall(request, env, origin) {
   if (!(await checkRateLimit(store, `install:${shop}`, 30, 3600))) {
     return json({ ok: false, code: 'RATE_LIMITED', reason: 'Too many install attempts for this shop. Try again later.' }, 429);
   }
+  if (await hasInstallRecord(store, shop)) {
+    const done = new URL('/auth/done', origin);
+    done.searchParams.set('shop', shop);
+    return new Response(null, { status: 302, headers: { Location: done.toString() } });
+  }
   const state = await saveState(store, { shop, wizardCallback: 'appstore' });
   const authorizeUrl = buildAuthorizeUrl({
     shop,
@@ -491,6 +506,11 @@ async function handleAuthCallback(request, env) {
   }
 
   const claim = await saveClaim(store, await encKeyB64(env), {
+    shop,
+    accessToken: exchanged.accessToken,
+    scope: exchanged.scope,
+  });
+  await saveInstallRecord(store, await encKeyB64(env), {
     shop,
     accessToken: exchanged.accessToken,
     scope: exchanged.scope,
@@ -572,7 +592,14 @@ export async function handleFetch(request, env) {
       return handleAuthClaim(request, env);
     }
     if (method === 'POST' && pathname === '/webhooks/app-uninstalled') {
-      return handleShopifyWebhook(request, env);
+      const res = await handleShopifyWebhook(request, env);
+      if (res.ok) {
+        const shop = normalizeShop(request.headers.get('X-Shopify-Shop-Domain'));
+        if (shop) {
+          try { await env.OAUTH_STORE.delete(`install:${shop}`); } catch { /* best effort */ }
+        }
+      }
+      return res;
     }
     if (method === 'POST' && pathname.startsWith('/webhooks/gdpr/')) {
       return handleShopifyWebhook(request, env);
