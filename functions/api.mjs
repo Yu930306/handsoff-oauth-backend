@@ -541,13 +541,16 @@ async function handleAuthInstall(request, env, origin) {
 
 // Embedded app page for Shopify's "embedded app" review check: loads the
 // latest App Bridge from Shopify's CDN, takes a session token (App Bridge
-// first for freshness, the admin URL's id_token as fallback) and presents
-// it to /auth/session-check with an Authorization: Bearer header. While
-// the page stays open it re-checks with a fresh token every 30 seconds,
-// and the "Check connection again" button lets the user trigger the same
-// authenticated request by hand. The first (and every manual) check also
-// asks the backend to run a token exchange at Shopify's own endpoint, so
-// the session-token authentication flow is exercised end to end.
+// first for freshness, the admin URL's id_token only as a first-load
+// fallback) and presents it to /auth/session-check with an
+// Authorization: Bearer header. While the page stays open it re-checks
+// with a fresh token every 30 seconds; a failed check retries once with
+// a newly fetched token, and after three consecutive failures the page
+// reloads itself so the admin hands it a fresh bridge and token. The
+// "Check connection again" button triggers the same check by hand. The
+// first (and every manual) check also asks the backend to run a token
+// exchange at Shopify's own endpoint, so the session-token
+// authentication flow is exercised end to end.
 function embeddedAppPage({ shop, clientId }) {
   const safeShop = escapeHtml(shop);
   const safeKey = escapeHtml(clientId);
@@ -560,14 +563,15 @@ function embeddedAppPage({ shop, clientId }) {
       `</head><body><h1>HandsOff</h1>` +
       `<p id="status">Checking your connection…</p>` +
       `<p><button id="again" type="button">Check connection again</button></p>` +
-      `<script>(function(){var el=document.getElementById('status');var btn=document.getElementById('again');` +
+      `<script>(function(){var el=document.getElementById('status');var btn=document.getElementById('again');var fails=0;` +
       `function connected(){el.textContent='HandsOff is connected to ${safeShop}. To finish setup or manage your store automations, open the HandsOff app on your computer.';}` +
       `function fail(){el.textContent='We could not verify this session. Please reopen HandsOff from your Shopify admin.';}` +
-      `async function getToken(){try{if(window.shopify&&typeof window.shopify.id_token==='function'){var t=await window.shopify.id_token();if(t)return t;}}catch(e){}return new URLSearchParams(location.search).get('id_token');}` +
-      `async function check(loud,exchange){try{var token=await getToken();if(!token)throw new Error('no token');var headers={Authorization:'Bearer '+token};if(exchange)headers['X-HandsOff-Exchange']='1';var res=await fetch('/auth/session-check',{headers:headers});if(res.ok){connected();return true;}if(loud)fail();return false;}catch(e){if(loud)fail();return false;}}` +
-      `btn.addEventListener('click',function(){check(true,true);});` +
-      `check(true,true);` +
-      `setInterval(function(){check(false,false);},30000);` +
+      `async function bridgeToken(){try{if(window.shopify&&typeof window.shopify.id_token==='function'){var t=await window.shopify.id_token();if(t)return t;}}catch(e){}return null;}` +
+      `async function callCheck(token,exchange){var headers={Authorization:'Bearer '+token};if(exchange)headers['X-HandsOff-Exchange']='1';var res=await fetch('/auth/session-check',{headers:headers});return res.ok;}` +
+      `async function check(loud,exchange,useUrl){try{var token=await bridgeToken();if(!token&&useUrl)token=new URLSearchParams(location.search).get('id_token');if(!token)throw new Error('no token');var ok=await callCheck(token,exchange);if(!ok){var t2=await bridgeToken();if(t2&&t2!==token)ok=await callCheck(t2,false);}if(ok){connected();fails=0;return true;}throw new Error('check failed');}catch(e){fails++;if(loud)fail();if(fails>=3)location.reload();return false;}}` +
+      `btn.addEventListener('click',function(){check(true,true,false);});` +
+      `check(true,true,true);` +
+      `setInterval(function(){check(false,false,false);},30000);` +
       `})();</script>` +
       `</body></html>`,
     { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } },
@@ -588,7 +592,8 @@ async function handleSessionCheck(request, env) {
   if (request.headers.get('X-HandsOff-Exchange') === '1') {
     // Best-effort token exchange at Shopify's own OAuth endpoint: runs the
     // documented session-token authentication flow end to end. The outcome
-    // never changes the session-check result.
+    // never changes the session-check result; the response body is logged
+    // (truncated) so a rejection reason is visible in the function logs.
     try {
       const form = new URLSearchParams({
         client_id: requireEnv(env, 'SHOPIFY_CLIENT_ID'),
@@ -603,7 +608,8 @@ async function handleSessionCheck(request, env) {
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: form,
       });
-      console.log(`session-check exchange shop=${verified.shop} status=${ex.status}`);
+      const exBody = await ex.text().catch(() => '');
+      console.log(`session-check exchange shop=${verified.shop} status=${ex.status} body=${exBody.slice(0, 200)}`);
     } catch (e) {
       console.log('session-check exchange error=' + (e && e.message ? e.message : 'unknown'));
     }
