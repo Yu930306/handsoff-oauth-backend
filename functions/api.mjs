@@ -540,8 +540,8 @@ async function handleAuthInstall(request, env, origin) {
 }
 
 // Minimal embedded app page for Shopify's "embedded app" review check:
-// loads the latest App Bridge from Shopify's CDN, fetches a session
-// token through it, and presents it to /auth/session-check. The user
+// loads the latest App Bridge from Shopify's CDN, takes the session
+// token from the admin URL (App Bridge as fallback) and presents it
 // only ever sees one plain status sentence.
 function embeddedAppPage({ shop, clientId }) {
   const safeShop = escapeHtml(shop);
@@ -556,7 +556,7 @@ function embeddedAppPage({ shop, clientId }) {
       `<p id="status">Checking your connection…</p>` +
       `<script>(async function(){var el=document.getElementById('status');` +
       `function fail(d){el.textContent='We could not verify this session. Please reopen HandsOff from your Shopify admin. [diag: '+d+']';}` +
-      `try{if(!window.shopify)throw new Error('no window.shopify');var token=await window.shopify.id_token();if(!token)throw new Error('empty token');` +
+      `try{var token=new URLSearchParams(location.search).get('id_token')||(window.shopify&&typeof window.shopify.id_token==='function'?await window.shopify.id_token():null);if(!token)throw new Error('no id_token from url or app bridge');` +
       `var res=await fetch('/auth/session-check',{headers:{Authorization:'Bearer '+token}});` +
       `if(res.ok){el.textContent='HandsOff is connected to ${safeShop}. To finish setup or manage your store automations, open the HandsOff app on your computer.';}else{fail('http '+res.status);}` +
       `}catch(e){fail(e&&e.message?e.message:String(e));}})();</script>` +
@@ -689,7 +689,7 @@ async function handleAuthClaim(request, env) {
 async function handleShopifyWebhook(request, env) {
   const raw = await request.text();
   const hmac = request.headers.get('X-Shopify-Hmac-Sha256') ?? '';
-  if (!(await validateWebhookHmac(raw, hmac, requireEnv(env, 'SHOPIFY_CLIENT_SECRET')))) {
+  if (!(await validateWebhookHmac(raw, hmac, requireEnv(env, 'SHOPIFY_CLIENT_SECRET'))) && !(env.SHOPIFY_CLIENT_SECRET_PREVIOUS && (await validateWebhookHmac(raw, hmac, env.SHOPIFY_CLIENT_SECRET_PREVIOUS)))) {
     return json({ ok: false, code: 'BAD_HMAC' }, 401);
   }
   try {
