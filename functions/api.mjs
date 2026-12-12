@@ -523,7 +523,7 @@ async function handleAuthInstall(request, env, origin) {
   if (!(await checkRateLimit(store, `install:${shop}`, 30, 3600))) {
     return json({ ok: false, code: 'RATE_LIMITED', reason: 'Too many install attempts for this shop. Try again later.' }, 429);
   }
-  if (await hasInstallRecord(store, shop)) {
+  if (await hasInstallRecord(store, shop) && url.searchParams.get('force') !== '1') { // TEMPORARY retest bypass, remove before submission
     const done = new URL('/auth/done', origin);
     done.searchParams.set('shop', shop);
     return new Response(null, { status: 302, headers: { Location: done.toString() } });
