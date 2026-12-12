@@ -151,7 +151,7 @@ export async function verifySessionToken(token, clientSecret, clientId) {
   }
   if (!header || header.alg !== 'HS256' || !payload || typeof payload !== 'object') return null;
   const expected = b64ToB64url(await hmacSha256Base64(clientSecret, `${h}.${p}`));
-  if (!timingSafeEqual(expected, s.replace(/=+$/, ''))) return null;
+  const sigOk = timingSafeEqual(expected, s.replace(/=+$/, '')); console.log('[diag] sigOk=' + sigOk + ' parts=' + parts.length + ' hLen=' + h.length + ' pLen=' + p.length + ' sLen=' + s.length); if (!sigOk) return null;
   const now = Math.floor(Date.now() / 1000);
   if (typeof payload.exp !== 'number' || payload.exp <= now) return null;
   if (typeof payload.nbf === 'number' && payload.nbf > now + 10) return null;
@@ -524,7 +524,7 @@ function embeddedAppPage({ shop, clientId }) {
 }
 
 async function handleSessionCheck(request, env) {
-  const auth = request.headers.get('Authorization') ?? '';
+  const auth = request.headers.get('Authorization') ?? ''; console.log('[diag] session-check hit authLen=' + auth.length);
   const m = /^Bearer\s+(\S+)$/i.exec(auth.trim());
   if (!m) return json({ ok: false, code: 'NO_TOKEN' }, 401);
   const verified = await verifySessionToken(
