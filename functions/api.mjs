@@ -591,7 +591,7 @@ async function handleAuthCallback(request, env) {
       .map((s) => s.trim())
       .filter(Boolean),
   );
-  const missing = REQUIRED_SCOPES.filter((s) => !granted.has(s));
+const missing = REQUIRED_SCOPES.filter((s) => granted.has(s) || (s.startsWith('read_') && granted.has('write_' + s.slice(5))));
   if (missing.length > 0) {
     return fail(`授权缺权限：${missing.join('、')}。请在安装时允许全部权限后重试。`);
   }
