@@ -601,7 +601,6 @@ async function handleSessionCheck(request, env) {
         grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
         subject_token: m[1],
         subject_token_type: 'urn:ietf:params:oauth:token-type:id_token',
-        requested_token_type: 'urn:ietf:params:oauth:token-type:access_token',
       });
       const ex = await fetch(`https://${verified.shop}/admin/oauth/access_token`, {
         method: 'POST',
