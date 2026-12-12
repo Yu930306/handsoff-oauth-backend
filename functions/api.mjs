@@ -566,7 +566,7 @@ function embeddedAppPage({ shop, clientId }) {
       `<script>(function(){var el=document.getElementById('status');var btn=document.getElementById('again');var fails=0;` +
       `function connected(){el.textContent='HandsOff is connected to ${safeShop}. To finish setup or manage your store automations, open the HandsOff app on your computer.';}` +
       `function fail(){el.textContent='We could not verify this session. Please reopen HandsOff from your Shopify admin.';}` +
-      `async function bridgeToken(){try{if(window.shopify&&typeof window.shopify.id_token==='function'){var t=await window.shopify.id_token();if(t)return t;}}catch(e){}return null;}` +
+      `async function bridgeToken(){try{if(window.shopify){if(typeof window.shopify.idToken==='function'){var t=await window.shopify.idToken();if(t)return t;}if(typeof window.shopify.id_token==='function'){var t2=await window.shopify.id_token();if(t2)return t2;}}}catch(e){}return null;}` +
       `async function callCheck(token,exchange){var headers={Authorization:'Bearer '+token};if(exchange)headers['X-HandsOff-Exchange']='1';var res=await fetch('/auth/session-check',{headers:headers});return res.ok;}` +
       `async function check(loud,exchange,useUrl){try{var token=await bridgeToken();if(!token&&useUrl)token=new URLSearchParams(location.search).get('id_token');if(!token)throw new Error('no token');var ok=await callCheck(token,exchange);if(!ok){var t2=await bridgeToken();if(t2&&t2!==token)ok=await callCheck(t2,false);}if(ok){connected();fails=0;return true;}throw new Error('check failed');}catch(e){fails++;if(loud)fail();if(fails>=3)location.reload();return false;}}` +
       `btn.addEventListener('click',function(){check(true,true,false);});` +
