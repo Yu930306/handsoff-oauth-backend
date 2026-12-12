@@ -157,7 +157,7 @@ export async function verifySessionToken(token, clientSecret, clientId) {
   }
   if (!header || header.alg !== 'HS256' || !payload || typeof payload !== 'object') return null;
   const expected = b64ToB64url(await hmacSha256Base64(clientSecret, `${h}.${p}`));
-  const sigOk = timingSafeEqual(expected, s.replace(/=+$/, '')); console.log('[diag] sigOk=' + sigOk + ' parts=' + parts.length + ' hLen=' + h.length + ' pLen=' + p.length + ' sLen=' + s.length); if (!sigOk) return null;
+  const sigOk = timingSafeEqual(expected, s.replace(/=+$/, '')); if (!sigOk) return null;
   const now = Math.floor(Date.now() / 1000);
   if (typeof payload.exp !== 'number' || payload.exp <= now) return null;
   if (typeof payload.nbf === 'number' && payload.nbf > now + 10) return null;
@@ -523,7 +523,7 @@ async function handleAuthInstall(request, env, origin) {
   if (!(await checkRateLimit(store, `install:${shop}`, 30, 3600))) {
     return json({ ok: false, code: 'RATE_LIMITED', reason: 'Too many install attempts for this shop. Try again later.' }, 429);
   }
-  if (await hasInstallRecord(store, shop) && url.searchParams.get('force') !== '1') { // TEMPORARY retest bypass, remove before submission
+  if (await hasInstallRecord(store, shop)) {
     const done = new URL('/auth/done', origin);
     done.searchParams.set('shop', shop);
     return new Response(null, { status: 302, headers: { Location: done.toString() } });
@@ -542,7 +542,7 @@ async function handleAuthInstall(request, env, origin) {
 // Minimal embedded app page for Shopify's "embedded app" review check:
 // loads the latest App Bridge from Shopify's CDN, takes the session
 // token from the admin URL (App Bridge as fallback) and presents it
-// only ever sees one plain status sentence.
+// to /auth/session-check. The user only ever sees one plain status sentence.
 function embeddedAppPage({ shop, clientId }) {
   const safeShop = escapeHtml(shop);
   const safeKey = escapeHtml(clientId);
@@ -555,7 +555,7 @@ function embeddedAppPage({ shop, clientId }) {
       `</head><body><h1>HandsOff</h1>` +
       `<p id="status">Checking your connection…</p>` +
       `<script>(async function(){var el=document.getElementById('status');` +
-      `function fail(d){el.textContent='We could not verify this session. Please reopen HandsOff from your Shopify admin. [diag: '+d+']';}` +
+      `function fail(){el.textContent='We could not verify this session. Please reopen HandsOff from your Shopify admin.';}` +
       `try{var token=new URLSearchParams(location.search).get('id_token')||(window.shopify&&typeof window.shopify.id_token==='function'?await window.shopify.id_token():null);if(!token)throw new Error('no id_token from url or app bridge');` +
       `var res=await fetch('/auth/session-check',{headers:{Authorization:'Bearer '+token}});` +
       `if(res.ok){el.textContent='HandsOff is connected to ${safeShop}. To finish setup or manage your store automations, open the HandsOff app on your computer.';}else{fail('http '+res.status);}` +
@@ -566,7 +566,7 @@ function embeddedAppPage({ shop, clientId }) {
 }
 
 async function handleSessionCheck(request, env) {
-  const auth = request.headers.get('Authorization') ?? ''; console.log('[diag] session-check hit authLen=' + auth.length);
+  const auth = request.headers.get('Authorization') ?? '';
   const m = /^Bearer\s+(\S+)$/i.exec(auth.trim());
   if (!m) return json({ ok: false, code: 'NO_TOKEN' }, 401);
   requireEnv(env, 'SHOPIFY_CLIENT_SECRET');
