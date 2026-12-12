@@ -25,6 +25,12 @@
 // secrets, both set at deploy time):
 //   SHOPIFY_CLIENT_ID      the app's public client id
 //   SHOPIFY_CLIENT_SECRET  the app's client secret
+// Optional, only while a secret rotation is in flight:
+//   SHOPIFY_CLIENT_SECRET_PREVIOUS  the rotated-out secret. Callback
+//     HMAC and session-token validation accept either secret while
+//     this is set (Shopify keeps signing with the old secret for a
+//     grace period after rotation). Unset = the single-secret
+//     behavior, exactly as before.
 // Plus one KV binding: OAUTH_STORE -> the existing namespace
 // (id 0eecaade7a4849c195fd2f88b4044a99, reused from the old Worker).
 // Two Worker-era variables are GONE by design:
@@ -164,6 +170,42 @@ export async function verifySessionToken(token, clientSecret, clientId) {
   }
   if (!shop) return null;
   return { shop };
+}
+
+// Secret rotation: during Shopify's rotation grace period, callbacks
+// and session tokens may still be signed with the rotated-out secret
+// while the env already holds the new one. When
+// SHOPIFY_CLIENT_SECRET_PREVIOUS is set, validation tries the primary
+// secret first, then the previous one; when it is unset, behavior is
+// exactly the single-secret behavior from before. The *Any helpers
+// report only WHICH secret matched ('primary' / 'previous' / 'none')
+// so handlers can log it — secret and token material is never logged.
+export function clientSecretCandidates(env) {
+  const out = [];
+  if (env.SHOPIFY_CLIENT_SECRET) {
+    out.push({ label: 'primary', secret: env.SHOPIFY_CLIENT_SECRET });
+  }
+  const prev = env.SHOPIFY_CLIENT_SECRET_PREVIOUS;
+  if (prev && prev !== env.SHOPIFY_CLIENT_SECRET) {
+    out.push({ label: 'previous', secret: prev });
+  }
+  return out;
+}
+
+export async function validateCallbackHmacAny(query, env) {
+  for (const c of clientSecretCandidates(env)) {
+    if (await validateShopifyCallbackHmac(query, c.secret)) return c.label;
+  }
+  return 'none';
+}
+
+export async function verifySessionTokenAny(token, env) {
+  const clientId = requireEnv(env, 'SHOPIFY_CLIENT_ID');
+  for (const c of clientSecretCandidates(env)) {
+    const verified = await verifySessionToken(token, c.secret, clientId);
+    if (verified) return { shop: verified.shop, matched: c.label };
+  }
+  return null;
 }
 
 async function postAccessToken(shop, body) {
@@ -514,7 +556,7 @@ function embeddedAppPage({ shop, clientId }) {
       `<p id="status">Checking your connection…</p>` +
       `<script>(async function(){var el=document.getElementById('status');` +
       `function fail(d){el.textContent='We could not verify this session. Please reopen HandsOff from your Shopify admin. [diag: '+d+']';}` +
-      `try{var token=new URLSearchParams(location.search).get('id_token')||(window.shopify&&typeof window.shopify.id_token==='function'?await window.shopify.id_token():null);if(!token)throw new Error('no id_token from url or app bridge');` +
+      `try{if(!window.shopify)throw new Error('no window.shopify');var token=await window.shopify.id_token();if(!token)throw new Error('empty token');` +
       `var res=await fetch('/auth/session-check',{headers:{Authorization:'Bearer '+token}});` +
       `if(res.ok){el.textContent='HandsOff is connected to ${safeShop}. To finish setup or manage your store automations, open the HandsOff app on your computer.';}else{fail('http '+res.status);}` +
       `}catch(e){fail(e&&e.message?e.message:String(e));}})();</script>` +
@@ -527,12 +569,13 @@ async function handleSessionCheck(request, env) {
   const auth = request.headers.get('Authorization') ?? ''; console.log('[diag] session-check hit authLen=' + auth.length);
   const m = /^Bearer\s+(\S+)$/i.exec(auth.trim());
   if (!m) return json({ ok: false, code: 'NO_TOKEN' }, 401);
-  const verified = await verifySessionToken(
-    m[1],
-    requireEnv(env, 'SHOPIFY_CLIENT_SECRET'),
-    requireEnv(env, 'SHOPIFY_CLIENT_ID'),
-  );
-  if (!verified) return json({ ok: false, code: 'BAD_TOKEN' }, 401);
+  requireEnv(env, 'SHOPIFY_CLIENT_SECRET');
+  const verified = await verifySessionTokenAny(m[1], env);
+  if (!verified) {
+    console.log('session-check matched=none');
+    return json({ ok: false, code: 'BAD_TOKEN' }, 401);
+  }
+  console.log(`session-check shop=${verified.shop} matched=${verified.matched}`);
   return json({ ok: true, shop: verified.shop });
 }
 
@@ -569,7 +612,9 @@ async function handleAuthCallback(request, env) {
   const code = q.get('code');
   if (!code) return fail('Shopify 没有返回授权码。请回到向导重新授权。');
   const secret = requireEnv(env, 'SHOPIFY_CLIENT_SECRET');
-  if (!(await validateShopifyCallbackHmac(q, secret))) {
+  const hmacMatched = await validateCallbackHmacAny(q, env);
+  console.log(`auth callback hmac shop=${shop} matched=${hmacMatched}`);
+  if (hmacMatched === 'none') {
     return fail('签名校验失败。请回到向导重新授权。');
   }
 
@@ -737,6 +782,7 @@ export default async (req) => {
   const env = {
     SHOPIFY_CLIENT_ID: process.env.SHOPIFY_CLIENT_ID,
     SHOPIFY_CLIENT_SECRET: process.env.SHOPIFY_CLIENT_SECRET,
+    SHOPIFY_CLIENT_SECRET_PREVIOUS: process.env.SHOPIFY_CLIENT_SECRET_PREVIOUS,
     OAUTH_STORE: openBlobsStore(),
   };
   return handleFetch(req, env);
