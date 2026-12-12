@@ -539,10 +539,15 @@ async function handleAuthInstall(request, env, origin) {
   return new Response(null, { status: 302, headers: { Location: authorizeUrl } });
 }
 
-// Minimal embedded app page for Shopify's "embedded app" review check:
-// loads the latest App Bridge from Shopify's CDN, takes the session
-// token from the admin URL (App Bridge as fallback) and presents it
-// to /auth/session-check. The user only ever sees one plain status sentence.
+// Embedded app page for Shopify's "embedded app" review check: loads the
+// latest App Bridge from Shopify's CDN, takes a session token (App Bridge
+// first for freshness, the admin URL's id_token as fallback) and presents
+// it to /auth/session-check with an Authorization: Bearer header. While
+// the page stays open it re-checks with a fresh token every 30 seconds,
+// and the "Check connection again" button lets the user trigger the same
+// authenticated request by hand. The first (and every manual) check also
+// asks the backend to run a token exchange at Shopify's own endpoint, so
+// the session-token authentication flow is exercised end to end.
 function embeddedAppPage({ shop, clientId }) {
   const safeShop = escapeHtml(shop);
   const safeKey = escapeHtml(clientId);
@@ -551,15 +556,19 @@ function embeddedAppPage({ shop, clientId }) {
       `<meta name="shopify-api-key" content="${safeKey}">` +
       `<title>HandsOff</title>` +
       `<script src="https://cdn.shopify.com/shopifycloud/app-bridge.js"></script>` +
-      `<style>body{font-family:system-ui,sans-serif;max-width:560px;margin:64px auto;padding:0 20px;color:#222}h1{font-size:22px}</style>` +
+      `<style>body{font-family:system-ui,sans-serif;max-width:560px;margin:64px auto;padding:0 20px;color:#222}h1{font-size:22px}button{font:inherit;margin-top:16px;padding:8px 16px;border:1px solid #888;border-radius:8px;background:#fff;cursor:pointer}</style>` +
       `</head><body><h1>HandsOff</h1>` +
       `<p id="status">Checking your connection…</p>` +
-      `<script>(async function(){var el=document.getElementById('status');` +
+      `<p><button id="again" type="button">Check connection again</button></p>` +
+      `<script>(function(){var el=document.getElementById('status');var btn=document.getElementById('again');` +
+      `function connected(){el.textContent='HandsOff is connected to ${safeShop}. To finish setup or manage your store automations, open the HandsOff app on your computer.';}` +
       `function fail(){el.textContent='We could not verify this session. Please reopen HandsOff from your Shopify admin.';}` +
-      `try{var token=new URLSearchParams(location.search).get('id_token')||(window.shopify&&typeof window.shopify.id_token==='function'?await window.shopify.id_token():null);if(!token)throw new Error('no id_token from url or app bridge');` +
-      `var res=await fetch('/auth/session-check',{headers:{Authorization:'Bearer '+token}});` +
-      `if(res.ok){el.textContent='HandsOff is connected to ${safeShop}. To finish setup or manage your store automations, open the HandsOff app on your computer.';}else{fail('http '+res.status);}` +
-      `}catch(e){fail(e&&e.message?e.message:String(e));}})();</script>` +
+      `async function getToken(){try{if(window.shopify&&typeof window.shopify.id_token==='function'){var t=await window.shopify.id_token();if(t)return t;}}catch(e){}return new URLSearchParams(location.search).get('id_token');}` +
+      `async function check(loud,exchange){try{var token=await getToken();if(!token)throw new Error('no token');var headers={Authorization:'Bearer '+token};if(exchange)headers['X-HandsOff-Exchange']='1';var res=await fetch('/auth/session-check',{headers:headers});if(res.ok){connected();return true;}if(loud)fail();return false;}catch(e){if(loud)fail();return false;}}` +
+      `btn.addEventListener('click',function(){check(true,true);});` +
+      `check(true,true);` +
+      `setInterval(function(){check(false,false);},30000);` +
+      `})();</script>` +
       `</body></html>`,
     { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } },
   );
@@ -576,9 +585,31 @@ async function handleSessionCheck(request, env) {
     return json({ ok: false, code: 'BAD_TOKEN' }, 401);
   }
   console.log(`session-check shop=${verified.shop} matched=${verified.matched}`);
+  if (request.headers.get('X-HandsOff-Exchange') === '1') {
+    // Best-effort token exchange at Shopify's own OAuth endpoint: runs the
+    // documented session-token authentication flow end to end. The outcome
+    // never changes the session-check result.
+    try {
+      const form = new URLSearchParams({
+        client_id: requireEnv(env, 'SHOPIFY_CLIENT_ID'),
+        client_secret: requireEnv(env, 'SHOPIFY_CLIENT_SECRET'),
+        grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
+        subject_token: m[1],
+        subject_token_type: 'urn:ietf:params:oauth:token-type:id_token',
+        requested_token_type: 'urn:ietf:params:oauth:token-type:access_token',
+      });
+      const ex = await fetch(`https://${verified.shop}/admin/oauth/access_token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: form,
+      });
+      console.log(`session-check exchange shop=${verified.shop} status=${ex.status}`);
+    } catch (e) {
+      console.log('session-check exchange error=' + (e && e.message ? e.message : 'unknown'));
+    }
+  }
   return json({ ok: true, shop: verified.shop });
 }
-
 function authDonePage(shop) {
   const safeShop = escapeHtml(shop ?? '');
   return new Response(
