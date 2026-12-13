@@ -516,7 +516,7 @@ async function handleAuthInstall(request, env, origin) {
     return new Response(
       '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>HandsOff</title></head>' +
         '<body style="font-family:system-ui,sans-serif;max-width:560px;margin:64px auto;padding:0 20px;color:#222">' +
-        '<h1>HandsOff</h1><p>Open HandsOff from your Shopify admin, or use the desktop install wizard to connect your store.</p></body></html>',
+        '<h1>HandsOff</h1><p>Open HandsOff from your Shopify admin to finish setup and manage your store automations.</p></body></html>',
       { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } },
     );
   }
@@ -539,18 +539,26 @@ async function handleAuthInstall(request, env, origin) {
   return new Response(null, { status: 302, headers: { Location: authorizeUrl } });
 }
 
-// Embedded app page for Shopify's "embedded app" review check: loads the
-// latest App Bridge from Shopify's CDN, takes a session token (App Bridge
-// first for freshness, the admin URL's id_token only as a first-load
-// fallback) and presents it to /auth/session-check with an
-// Authorization: Bearer header. While the page stays open it re-checks
-// with a fresh token every 30 seconds; a failed check retries once with
-// a newly fetched token, and after three consecutive failures the page
-// reloads itself so the admin hands it a fresh bridge and token. The
-// "Check connection again" button triggers the same check by hand. The
-// first (and every manual) check also asks the backend to run a token
-// exchange at Shopify's own endpoint, so the session-token
-// authentication flow is exercised end to end.
+// Embedded app page (rewritten 2026-12-13 for the app-review fixes).
+// First load is built to survive the reviewer's path — a brand-new
+// development store, Install app clicked, app opened for the first time:
+//   * the landing state is always a "Connecting to your store…" loading
+//     view; the app UI and the error view are both hidden until the
+//     first session check resolves;
+//   * token acquisition waits for App Bridge to finish initializing
+//     (polls up to 8s) and every async step has a timeout, so a slow
+//     bridge or a cold function can no longer strand the first load;
+//   * a failed first check retries automatically with backoff (4
+//     attempts) before the error view is shown, and the error view's
+//     button re-runs the whole boot sequence;
+//   * once connected, the page IS the app: store setup and automation
+//     management (view / create / edit / enable / disable) all happen
+//     here, backed by /api/app/* with the session token. Nothing in
+//     the page sends the merchant anywhere else to finish setup.
+// The first successful check still asks the backend to run a token
+// exchange at Shopify's own endpoint (X-HandsOff-Exchange), so the
+// session-token authentication flow is exercised end to end, and a
+// quiet re-check runs every 30 seconds while the page stays open.
 function embeddedAppPage({ shop, clientId }) {
   const safeShop = escapeHtml(shop);
   const safeKey = escapeHtml(clientId);
@@ -559,19 +567,54 @@ function embeddedAppPage({ shop, clientId }) {
       `<meta name="shopify-api-key" content="${safeKey}">` +
       `<title>HandsOff</title>` +
       `<script src="https://cdn.shopify.com/shopifycloud/app-bridge.js"></script>` +
-      `<style>body{font-family:system-ui,sans-serif;max-width:560px;margin:64px auto;padding:0 20px;color:#222}h1{font-size:22px}button{font:inherit;margin-top:16px;padding:8px 16px;border:1px solid #888;border-radius:8px;background:#fff;cursor:pointer}</style>` +
-      `</head><body><h1>HandsOff</h1>` +
-      `<p id="status">Checking your connection…</p>` +
-      `<p><button id="again" type="button">Check connection again</button></p>` +
-      `<script>(function(){var el=document.getElementById('status');var btn=document.getElementById('again');var fails=0;` +
-      `function connected(){el.textContent='HandsOff is connected to ${safeShop}. To finish setup or manage your store automations, open the HandsOff app on your computer.';}` +
-      `function fail(){el.textContent='We could not verify this session. Please reopen HandsOff from your Shopify admin.';}` +
-      `async function bridgeToken(){try{if(window.shopify){if(typeof window.shopify.idToken==='function'){var t=await window.shopify.idToken();if(t)return t;}if(typeof window.shopify.id_token==='function'){var t2=await window.shopify.id_token();if(t2)return t2;}}}catch(e){}return null;}` +
-      `async function callCheck(token,exchange){var headers={Authorization:'Bearer '+token};if(exchange)headers['X-HandsOff-Exchange']='1';var res=await fetch('/auth/session-check',{headers:headers});return res.ok;}` +
-      `async function check(loud,exchange,useUrl){try{var token=await bridgeToken();if(!token&&useUrl)token=new URLSearchParams(location.search).get('id_token');if(!token)throw new Error('no token');var ok=await callCheck(token,exchange);if(!ok){var t2=await bridgeToken();if(t2&&t2!==token)ok=await callCheck(t2,false);}if(ok){connected();fails=0;return true;}throw new Error('check failed');}catch(e){fails++;if(loud)fail();if(fails>=3)location.reload();return false;}}` +
-      `btn.addEventListener('click',function(){check(true,true,false);});` +
-      `check(true,true,true);` +
-      `setInterval(function(){check(false,false,false);},30000);` +
+      `<style>body{font-family:system-ui,sans-serif;max-width:720px;margin:40px auto;padding:0 20px;color:#222}h1{font-size:24px}h2{font-size:18px;margin:0 0 8px}h3{font-size:15px;margin:20px 0 8px}.muted{color:#666}.small{font-size:13px}.card{border:1px solid #ddd;border-radius:12px;padding:20px;margin:20px 0}label{display:block;margin:12px 0 4px;font-weight:600}input,select,textarea{font:inherit;width:100%;box-sizing:border-box;padding:8px;border:1px solid #bbb;border-radius:8px}button{font:inherit;padding:8px 16px;border:1px solid #888;border-radius:8px;background:#fff;cursor:pointer}button.primary{background:#111;color:#fff;border-color:#111}.row{border-top:1px solid #eee;padding:14px 0}.row:first-of-type{border-top:none}.row-head{display:flex;justify-content:space-between;gap:12px;align-items:flex-start}.row-title{font-weight:600}.pill{display:inline-block;font-size:12px;padding:2px 8px;border-radius:999px;border:1px solid #999;margin-left:8px}.pill.on{background:#e6f4ea;border-color:#34a853}.actions{display:flex;gap:8px;flex:none}.editor{margin-top:12px;background:#fafafa;border:1px solid #eee;border-radius:8px;padding:12px}.ok{color:#137333}</style>` +
+      `</head><body>` +
+      `<div id="view-loading"><h1>HandsOff</h1><p>Connecting to your store…</p><p class="muted">This usually takes a few seconds.</p></div>` +
+      `<div id="view-error" hidden><h1>HandsOff</h1><p>We could not verify your Shopify session yet.</p><p class="muted">Open HandsOff from the Apps menu in your Shopify admin, or try again here.</p><p><button id="retry" type="button">Try again</button></p></div>` +
+      `<div id="view-app" hidden>` +
+      `<h1>HandsOff</h1><p class="muted">Connected to <b>${safeShop}</b> · <span class="ok">●</span> <span id="conn-label">Session active</span></p>` +
+      `<section class="card"><h2>Store setup</h2><p class="muted" id="setup-hint"></p>` +
+      `<form id="setup-form">` +
+      `<label for="f-email">Notification email</label><input id="f-email" type="email" autocomplete="email" placeholder="you@yourstore.com">` +
+      `<label for="f-provider">AI writing provider</label><select id="f-provider"><option value="templates">Built-in templates (no AI key needed)</option><option value="claude">Claude</option><option value="gemini">Gemini</option></select>` +
+      `<label for="f-category">Product category</label><input id="f-category" type="text" maxlength="60" placeholder="e.g. Menswear">` +
+      `<label for="f-lang">Content language</label><select id="f-lang"></select>` +
+      `<p><button class="primary" type="submit">Save setup</button> <span id="setup-saved" class="muted"></span></p></form></section>` +
+      `<section class="card"><h2>Automations</h2><p class="muted">Turn automations on or off and adjust how they run. Changes save to your store right away.</p><div id="auto-list"></div>` +
+      `<h3>Add your own automation</h3><form id="create-form">` +
+      `<label for="c-name">Name</label><input id="c-name" type="text" maxlength="80" required>` +
+      `<label for="c-desc">What it does</label><input id="c-desc" type="text" maxlength="300">` +
+      `<label for="c-schedule">Runs</label><select id="c-schedule"></select>` +
+      `<p><button type="submit">Add automation</button> <span id="create-saved" class="muted"></span></p></form></section>` +
+      `</div>` +
+      `<script>(function(){` +
+      `var LANGS=[['en','English'],['zh','中文'],['es','Español'],['fr','Français'],['de','Deutsch'],['ja','日本語'],['ko','한국어'],['pt','Português'],['it','Italiano'],['nl','Nederlands']];` +
+      `var CUSTOM_SCHEDULES=['On event','Every 12 hours','Daily','Weekly on Monday','Weekly on Friday'];` +
+      `var state=null;var bgFails=0;` +
+      `function $(id){return document.getElementById(id);}` +
+      `function sleep(ms){return new Promise(function(r){setTimeout(r,ms);});}` +
+      `function withTimeout(p,ms){return Promise.race([p,new Promise(function(_,rej){setTimeout(function(){rej(new Error('timeout'));},ms);})]);}` +
+      `async function bridgeToken(){var deadline=Date.now()+8000;while(Date.now()<deadline){try{if(window.shopify){if(typeof window.shopify.idToken==='function'){var t=await withTimeout(window.shopify.idToken(),5000);if(t)return t;}if(typeof window.shopify.id_token==='function'){var t2=await withTimeout(window.shopify.id_token(),5000);if(t2)return t2;}}}catch(e){}await sleep(200);}return null;}` +
+      `async function getToken(allowUrl){var t=await bridgeToken();if(t)return t;if(allowUrl){try{return new URLSearchParams(location.search).get('id_token');}catch(e){}}return null;}` +
+      `async function api(path,opts,allowUrl){opts=opts||{};var token=await getToken(allowUrl);if(!token)throw new Error('no token');var headers={Authorization:'Bearer '+token};if(opts.exchange)headers['X-HandsOff-Exchange']='1';var init={method:opts.method||'GET',headers:headers};if(opts.body){headers['Content-Type']='application/json';init.body=JSON.stringify(opts.body);}var res=await withTimeout(fetch(path,init),12000);if(!res.ok)throw new Error('http '+res.status);return res.json();}` +
+      `function show(id){var views=['view-loading','view-error','view-app'];for(var i=0;i<views.length;i++)$(views[i]).hidden=views[i]!==id;}` +
+      `function fillSelect(sel,values,current){sel.innerHTML='';values.forEach(function(v){var val=Array.isArray(v)?v[0]:v;var lab=Array.isArray(v)?v[1]:v;var o=document.createElement('option');o.value=val;o.textContent=lab;if(val===current)o.selected=true;sel.appendChild(o);});}` +
+      `function render(s){state=s;var su=s.setup;$('f-email').value=su.notifyEmail||'';$('f-provider').value=su.aiProvider||'templates';$('f-category').value=su.category||'';fillSelect($('f-lang'),LANGS,su.contentLanguage||'en');$('setup-hint').textContent=su.complete?'Your setup is saved. You can change it any time.':'Finish these four settings so your automations know where to send results and how to write.';var list=$('auto-list');list.innerHTML='';s.automations.forEach(function(a){list.appendChild(autoRow(a));});}` +
+      `function autoRow(a){var row=document.createElement('div');row.className='row';var head=document.createElement('div');head.className='row-head';var main=document.createElement('div');var title=document.createElement('div');title.className='row-title';title.textContent=a.name;var pill=document.createElement('span');pill.className='pill'+(a.enabled?' on':'');pill.textContent=a.enabled?'On':'Off';title.appendChild(pill);main.appendChild(title);var desc=document.createElement('div');desc.className='muted';desc.textContent=a.desc||'';main.appendChild(desc);var meta=document.createElement('div');meta.className='muted small';meta.textContent=a.kind==='event'?'Runs automatically when the event happens':'Runs: '+a.schedule;if(a.notes)meta.textContent+=' · '+a.notes;main.appendChild(meta);head.appendChild(main);var actions=document.createElement('div');actions.className='actions';var tog=document.createElement('button');tog.type='button';tog.textContent=a.enabled?'Turn off':'Turn on';tog.addEventListener('click',function(){act({action:'toggle',id:a.id,enabled:!a.enabled});});actions.appendChild(tog);var ed=document.createElement('button');ed.type='button';ed.textContent='Edit';actions.appendChild(ed);head.appendChild(actions);row.appendChild(head);var editor=document.createElement('div');editor.className='editor';editor.hidden=true;ed.addEventListener('click',function(){editor.hidden=!editor.hidden;});buildEditor(editor,a);row.appendChild(editor);return row;}` +
+      `function buildEditor(editor,a){if(!a.builtin){var nl=document.createElement('label');nl.textContent='Name';var ni=document.createElement('input');ni.type='text';ni.maxLength=80;ni.value=a.name;ni.id='e-name-'+a.id;editor.appendChild(nl);editor.appendChild(ni);var dl=document.createElement('label');dl.textContent='What it does';var di=document.createElement('input');di.type='text';di.maxLength=300;di.value=a.desc||'';di.id='e-desc-'+a.id;editor.appendChild(dl);editor.appendChild(di);}` +
+      `if(a.schedules&&a.schedules.length){var sl=document.createElement('label');sl.textContent='Runs';var ss=document.createElement('select');ss.id='e-schedule-'+a.id;fillSelect(ss,a.schedules,a.schedule);editor.appendChild(sl);editor.appendChild(ss);}` +
+      `var tl=document.createElement('label');tl.textContent='Notes';var ti=document.createElement('input');ti.type='text';ti.maxLength=500;ti.value=a.notes||'';ti.id='e-notes-'+a.id;editor.appendChild(tl);editor.appendChild(ti);` +
+      `var p=document.createElement('p');var save=document.createElement('button');save.type='button';save.className='primary';save.textContent='Save changes';save.addEventListener('click',function(){var body={action:'update',id:a.id};var se=$('e-schedule-'+a.id);if(se)body.schedule=se.value;var ne=$('e-notes-'+a.id);if(ne)body.notes=ne.value;if(!a.builtin){var nm=$('e-name-'+a.id);if(nm)body.name=nm.value;var ds=$('e-desc-'+a.id);if(ds)body.desc=ds.value;}act(body);});p.appendChild(save);` +
+      `if(!a.builtin){var del=document.createElement('button');del.type='button';del.textContent='Delete';del.addEventListener('click',function(){if(window.confirm('Delete this automation?'))act({action:'delete',id:a.id});});p.appendChild(del);}` +
+      `editor.appendChild(p);}` +
+      `async function act(body){try{var s=await api('/api/app/automations',{method:'POST',body:body},false);render(s);}catch(e){try{var s2=await api('/api/app/state',{},false);render(s2);}catch(e2){show('view-error');}}}` +
+      `async function boot(){show('view-loading');var delays=[0,1500,3000,5000];for(var i=0;i<delays.length;i++){if(delays[i])await sleep(delays[i]);try{await api('/auth/session-check',{exchange:i===0},true);var s=await api('/api/app/state',{},true);render(s);show('view-app');bgFails=0;return;}catch(e){}}show('view-error');}` +
+      `$('retry').addEventListener('click',function(){boot();});` +
+      `$('setup-form').addEventListener('submit',async function(ev){ev.preventDefault();try{var s=await api('/api/app/setup',{method:'POST',body:{notifyEmail:$('f-email').value,aiProvider:$('f-provider').value,category:$('f-category').value,contentLanguage:$('f-lang').value}},false);render(s);$('setup-saved').textContent='Saved.';}catch(e){$('setup-saved').textContent='Could not save. Check the email address and try again.';}});` +
+      `fillSelect($('c-schedule'),CUSTOM_SCHEDULES,'Daily');` +
+      `$('create-form').addEventListener('submit',async function(ev){ev.preventDefault();try{var s=await api('/api/app/automations',{method:'POST',body:{action:'create',name:$('c-name').value,desc:$('c-desc').value,schedule:$('c-schedule').value}},false);render(s);$('c-name').value='';$('c-desc').value='';$('create-saved').textContent='Added.';}catch(e){$('create-saved').textContent='Could not add it. Give it a name and try again.';}});` +
+      `setInterval(async function(){if(!state)return;try{await api('/auth/session-check',{},false);bgFails=0;$('conn-label').textContent='Session active';}catch(e){bgFails++;if(bgFails>=3)location.reload();else $('conn-label').textContent='Reconnecting…';}},30000);` +
+      `boot();` +
       `})();</script>` +
       `</body></html>`,
     { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } },
@@ -615,14 +658,263 @@ async function handleSessionCheck(request, env) {
   }
   return json({ ok: true, shop: verified.shop });
 }
+
+// ===========================================================================
+// Embedded app state + API (added 2026-12-13 for the app-review fixes).
+// The embedded page is the app: store setup and automation management
+// live here, per shop, in the same OAUTH_STORE under `appstate:{shop}`.
+// Every endpoint requires a valid Shopify session token (either secret
+// during rotation); the shop is taken from the token, never from the
+// request body, so one shop can never read or write another's state.
+// ===========================================================================
+
+export const AUTOMATION_CATALOG = [
+  { id: '0', name: 'Shopify Token Refresher', desc: 'Renews your store connection automatically so your automations never lose access.', kind: 'schedule', schedules: ['Every 12 hours'], defSchedule: 'Every 12 hours', defEnabled: true },
+  { id: 'A', name: 'Auto Product Description', desc: 'Writes a description for each new product and saves it back to the product.', kind: 'event', schedules: [], defSchedule: '', defEnabled: false },
+  { id: 'B', name: 'Product Photo Listing Pack', desc: 'Turns product photos into complete listings: title, description, tags and a listing sheet.', kind: 'event', schedules: [], defSchedule: '', defEnabled: false },
+  { id: 'C', name: 'Support Triage + Draft Reply', desc: 'Sorts support email and drafts a reply for your approval.', kind: 'event', schedules: [], defSchedule: '', defEnabled: false },
+  { id: 'D', name: 'Order Status Lookup', desc: 'Answers "where is my order" emails with a drafted reply using live order status.', kind: 'event', schedules: [], defSchedule: '', defEnabled: false },
+  { id: 'E', name: 'Abandoned Cart Recovery', desc: 'Sends a recovery email 30 minutes after a checkout is abandoned, with a day-2 follow-up.', kind: 'event', schedules: [], defSchedule: '', defEnabled: false },
+  { id: 'F', name: 'Review Follow-up + Weekly Summary', desc: 'Asks for a review 7 days after delivery and emails you a weekly summary.', kind: 'schedule', schedules: ['Weekly on Monday', 'Weekly on Friday'], defSchedule: 'Weekly on Monday', defEnabled: false },
+  { id: 'G', name: 'Inventory Alert + Supplier Email', desc: 'Scans stock and emails your supplier when an item runs low.', kind: 'schedule', schedules: ['Daily', 'Every 12 hours', 'Weekly on Monday'], defSchedule: 'Daily', defEnabled: false },
+  { id: 'H', name: 'Weekly Performance Report', desc: 'Collects your store metrics every week and emails you an analysis report.', kind: 'schedule', schedules: ['Weekly on Monday', 'Weekly on Friday'], defSchedule: 'Weekly on Monday', defEnabled: false },
+  { id: 'I', name: 'New Product Multi-channel Promo', desc: 'Drafts promotion posts for new products and emails them to you for approval.', kind: 'event', schedules: [], defSchedule: '', defEnabled: false },
+  { id: 'J', name: 'New Order Alert', desc: 'Emails you when a new order arrives, with customer value and risk flags.', kind: 'event', schedules: [], defSchedule: '', defEnabled: false },
+  { id: 'K', name: 'Weekly Acquisition Loop', desc: 'Prepares a weekly acquisition content pack, including a discount code.', kind: 'schedule', schedules: ['Weekly on Monday', 'Weekly on Friday'], defSchedule: 'Weekly on Monday', defEnabled: false },
+  { id: 'L', name: 'Customer Retention', desc: 'Sends repurchase emails and tags VIP customers automatically.', kind: 'schedule', schedules: ['Daily', 'Weekly on Monday'], defSchedule: 'Daily', defEnabled: false },
+];
+
+export const CUSTOM_SCHEDULES = ['On event', 'Every 12 hours', 'Daily', 'Weekly on Monday', 'Weekly on Friday'];
+const AI_PROVIDERS = ['templates', 'claude', 'gemini'];
+const CONTENT_LANGS = ['en', 'zh', 'es', 'fr', 'de', 'ja', 'ko', 'pt', 'it', 'nl'];
+
+function defaultAppState() {
+  return {
+    v: 1,
+    setup: { notifyEmail: '', aiProvider: 'templates', category: '', contentLanguage: 'en', savedAt: 0 },
+    overrides: {},
+    customs: [],
+    updatedAt: 0,
+  };
+}
+
+export function mergeAppState(stored) {
+  const base = defaultAppState();
+  if (!stored || typeof stored !== 'object') return base;
+  if (stored.setup && typeof stored.setup === 'object') {
+    base.setup = { ...base.setup, ...stored.setup };
+  }
+  if (stored.overrides && typeof stored.overrides === 'object') base.overrides = stored.overrides;
+  if (Array.isArray(stored.customs)) {
+    base.customs = stored.customs.filter(
+      (c) => c && typeof c.id === 'string' && typeof c.name === 'string',
+    );
+  }
+  base.updatedAt = Number(stored.updatedAt ?? 0) || 0;
+  return base;
+}
+
+export function presentAppState(shop, state) {
+  const automations = AUTOMATION_CATALOG.map((c) => {
+    const ov = state.overrides[c.id] ?? {};
+    return {
+      id: c.id,
+      name: c.name,
+      desc: c.desc,
+      builtin: true,
+      kind: c.kind,
+      schedules: c.schedules,
+      schedule: typeof ov.schedule === 'string' && c.schedules.includes(ov.schedule) ? ov.schedule : c.defSchedule,
+      notes: typeof ov.notes === 'string' ? ov.notes : '',
+      enabled: typeof ov.enabled === 'boolean' ? ov.enabled : c.defEnabled,
+    };
+  });
+  for (const c of state.customs) {
+    automations.push({
+      id: c.id,
+      name: c.name,
+      desc: typeof c.desc === 'string' ? c.desc : '',
+      builtin: false,
+      kind: CUSTOM_SCHEDULES[0] === c.schedule ? 'event' : 'schedule',
+      schedules: CUSTOM_SCHEDULES,
+      schedule: CUSTOM_SCHEDULES.includes(c.schedule) ? c.schedule : 'Daily',
+      notes: typeof c.notes === 'string' ? c.notes : '',
+      enabled: c.enabled === true,
+    });
+  }
+  return {
+    ok: true,
+    shop,
+    setup: {
+      notifyEmail: state.setup.notifyEmail,
+      aiProvider: state.setup.aiProvider,
+      category: state.setup.category,
+      contentLanguage: state.setup.contentLanguage,
+      complete: state.setup.savedAt > 0,
+    },
+    automations,
+  };
+}
+
+async function loadAppState(kv, shop) {
+  const raw = await kv.get(`appstate:${shop}`);
+  if (!raw) return defaultAppState();
+  try {
+    return mergeAppState(JSON.parse(raw));
+  } catch {
+    return defaultAppState();
+  }
+}
+
+async function saveAppState(kv, shop, state) {
+  state.updatedAt = Date.now();
+  await kv.put(`appstate:${shop}`, JSON.stringify(state));
+  return state;
+}
+
+async function requireAppShop(request, env) {
+  const auth = request.headers.get('Authorization') ?? '';
+  const m = /^Bearer\s+(\S+)$/i.exec(auth.trim());
+  if (!m) return null;
+  const verified = await verifySessionTokenAny(m[1], env);
+  return verified ? verified.shop : null;
+}
+
+function cleanStr(v, max) {
+  if (typeof v !== 'string') return '';
+  return v.trim().slice(0, max);
+}
+
+async function handleAppState(request, env) {
+  const shop = await requireAppShop(request, env);
+  if (!shop) return json({ ok: false, code: 'BAD_TOKEN' }, 401);
+  if (!(await checkRateLimit(env.OAUTH_STORE, `appread:${shop}`, 240, 3600))) {
+    return json({ ok: false, code: 'RATE_LIMITED' }, 429);
+  }
+  const state = await loadAppState(env.OAUTH_STORE, shop);
+  return json(presentAppState(shop, state));
+}
+
+async function handleAppSetup(request, env) {
+  const shop = await requireAppShop(request, env);
+  if (!shop) return json({ ok: false, code: 'BAD_TOKEN' }, 401);
+  if (!(await checkRateLimit(env.OAUTH_STORE, `appwrite:${shop}`, 120, 3600))) {
+    return json({ ok: false, code: 'RATE_LIMITED' }, 429);
+  }
+  const body = await readJson(request);
+  if (!body || typeof body !== 'object') {
+    return json({ ok: false, code: 'BAD_REQUEST', reason: '需要 JSON 请求体。' }, 400);
+  }
+  const notifyEmail = cleanStr(body.notifyEmail, 120);
+  if (notifyEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(notifyEmail)) {
+    return json({ ok: false, code: 'BAD_EMAIL', reason: 'Notification email is not a valid email address.' }, 400);
+  }
+  const aiProvider = AI_PROVIDERS.includes(body.aiProvider) ? body.aiProvider : 'templates';
+  const contentLanguage = CONTENT_LANGS.includes(body.contentLanguage) ? body.contentLanguage : 'en';
+  const state = await loadAppState(env.OAUTH_STORE, shop);
+  state.setup = {
+    notifyEmail,
+    aiProvider,
+    category: cleanStr(body.category, 60),
+    contentLanguage,
+    savedAt: Date.now(),
+  };
+  await saveAppState(env.OAUTH_STORE, shop, state);
+  return json(presentAppState(shop, state));
+}
+
+async function handleAppAutomations(request, env) {
+  const shop = await requireAppShop(request, env);
+  if (!shop) return json({ ok: false, code: 'BAD_TOKEN' }, 401);
+  if (!(await checkRateLimit(env.OAUTH_STORE, `appwrite:${shop}`, 120, 3600))) {
+    return json({ ok: false, code: 'RATE_LIMITED' }, 429);
+  }
+  const body = await readJson(request);
+  if (!body || typeof body !== 'object' || typeof body.action !== 'string') {
+    return json({ ok: false, code: 'BAD_REQUEST', reason: '需要 JSON 请求体（含 action）。' }, 400);
+  }
+  const state = await loadAppState(env.OAUTH_STORE, shop);
+  const catalogById = new Map(AUTOMATION_CATALOG.map((c) => [c.id, c]));
+  const id = typeof body.id === 'string' ? body.id : '';
+  const custom = state.customs.find((c) => c.id === id);
+
+  if (body.action === 'create') {
+    const name = cleanStr(body.name, 80);
+    if (!name) {
+      return json({ ok: false, code: 'BAD_NAME', reason: 'Give the automation a name.' }, 400);
+    }
+    if (state.customs.length >= 20) {
+      return json({ ok: false, code: 'TOO_MANY', reason: 'At most 20 custom automations per store.' }, 400);
+    }
+    state.customs.push({
+      id: `custom_${randomToken(8)}`,
+      name,
+      desc: cleanStr(body.desc, 300),
+      schedule: CUSTOM_SCHEDULES.includes(body.schedule) ? body.schedule : 'Daily',
+      notes: '',
+      enabled: true,
+      createdAt: Date.now(),
+    });
+    await saveAppState(env.OAUTH_STORE, shop, state);
+    return json(presentAppState(shop, state));
+  }
+
+  if (!catalogById.has(id) && !custom) {
+    return json({ ok: false, code: 'NOT_FOUND', reason: 'Unknown automation.' }, 404);
+  }
+
+  if (body.action === 'toggle') {
+    if (typeof body.enabled !== 'boolean') {
+      return json({ ok: false, code: 'BAD_REQUEST', reason: 'enabled must be a boolean.' }, 400);
+    }
+    if (custom) custom.enabled = body.enabled;
+    else state.overrides[id] = { ...(state.overrides[id] ?? {}), enabled: body.enabled };
+    await saveAppState(env.OAUTH_STORE, shop, state);
+    return json(presentAppState(shop, state));
+  }
+
+  if (body.action === 'update') {
+    if (custom) {
+      if (body.name !== undefined) {
+        const name = cleanStr(body.name, 80);
+        if (!name) return json({ ok: false, code: 'BAD_NAME', reason: 'Give the automation a name.' }, 400);
+        custom.name = name;
+      }
+      if (body.desc !== undefined) custom.desc = cleanStr(body.desc, 300);
+      if (body.schedule !== undefined && CUSTOM_SCHEDULES.includes(body.schedule)) custom.schedule = body.schedule;
+      if (body.notes !== undefined) custom.notes = cleanStr(body.notes, 500);
+    } else {
+      const cat = catalogById.get(id);
+      const ov = { ...(state.overrides[id] ?? {}) };
+      if (body.schedule !== undefined && cat.schedules.includes(body.schedule)) ov.schedule = body.schedule;
+      if (body.notes !== undefined) ov.notes = cleanStr(body.notes, 500);
+      state.overrides[id] = ov;
+    }
+    await saveAppState(env.OAUTH_STORE, shop, state);
+    return json(presentAppState(shop, state));
+  }
+
+  if (body.action === 'delete') {
+    if (!custom) {
+      return json({ ok: false, code: 'BUILTIN', reason: 'Built-in automations can be turned off but not deleted.' }, 400);
+    }
+    state.customs = state.customs.filter((c) => c.id !== id);
+    await saveAppState(env.OAUTH_STORE, shop, state);
+    return json(presentAppState(shop, state));
+  }
+
+  return json({ ok: false, code: 'BAD_ACTION', reason: 'Unknown action.' }, 400);
+}
+
 function authDonePage(shop) {
   const safeShop = escapeHtml(shop ?? '');
   return new Response(
     `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>HandsOff installed</title>` +
       `<style>body{font-family:system-ui,sans-serif;max-width:560px;margin:64px auto;padding:0 20px;color:#222}h1{font-size:22px}</style>` +
       `</head><body><h1>HandsOff is connected ✓</h1>` +
-      `<p>Your store <b>${safeShop}</b> authorized HandsOff. To finish setup, open the HandsOff install wizard on your computer — it picks up this authorization automatically.</p>` +
-      `<p>You can close this tab.</p></body></html>`,
+      `<p>Your store <b>${safeShop}</b> authorized HandsOff.</p>` +
+      `<p>To finish setup and manage your automations, open HandsOff from the Apps menu in your Shopify admin — everything runs right inside Shopify.</p>` +
+      `<p><a href="https://${safeShop}/admin/apps">Open your Shopify apps</a></p></body></html>`,
     { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } },
   );
 }
@@ -772,12 +1064,23 @@ export async function handleFetch(request, env) {
         const shop = normalizeShop(request.headers.get('X-Shopify-Shop-Domain'));
         if (shop) {
           try { await env.OAUTH_STORE.delete(`install:${shop}`); } catch { /* best effort */ }
+          try { await env.OAUTH_STORE.delete(`appstate:${shop}`); } catch { /* best effort */ }
         }
       }
       return res;
     }
     if (method === 'POST' && pathname.startsWith('/webhooks/gdpr/')) {
       return handleShopifyWebhook(request, env);
+    }
+
+    if (method === 'GET' && pathname === '/api/app/state') {
+      return handleAppState(request, env);
+    }
+    if (method === 'POST' && pathname === '/api/app/setup') {
+      return handleAppSetup(request, env);
+    }
+    if (method === 'POST' && pathname === '/api/app/automations') {
+      return handleAppAutomations(request, env);
     }
 
     return json({ ok: false, code: 'NOT_FOUND' }, 404);
