@@ -229,12 +229,27 @@ async function postAccessToken(shop, body) {
 }
 
 export async function exchangeCode({ shop, clientId, clientSecret, code }) {
+  // expiring: 1 — the Admin API no longer accepts non-expiring tokens
+  // ("Non-expiring access tokens are no longer accepted for the Admin
+  // API", hit during the 2026-12-14 E2E), so the install exchange must
+  // produce an EXPIRING offline token. Shopify then also returns a
+  // refresh token and expires_in; both are persisted (encrypted) in the
+  // install record and getValidAccessToken() refreshes before use —
+  // refresh_token grant first, Workflow 0's client_credentials grant as
+  // the fallback. Older Shopify behavior may omit both fields; the
+  // callers treat nulls as "legacy record" and still work.
   const data = await postAccessToken(shop, {
     client_id: clientId,
     client_secret: clientSecret,
     code,
+    expiring: 1,
   });
-  return { accessToken: data.access_token, scope: data.scope ?? '' };
+  return {
+    accessToken: data.access_token,
+    scope: data.scope ?? '',
+    refreshToken: typeof data.refresh_token === 'string' ? data.refresh_token : null,
+    expiresInSec: Number(data.expires_in) > 0 ? Number(data.expires_in) : null,
+  };
 }
 
 export function isValidWizardCallback(raw) {
@@ -374,9 +389,77 @@ export async function claimOnce(kv, encKeyB64, claim, shop) {
   return { accessToken, scope: rec.scope ?? '' };
 }
 
-export async function saveInstallRecord(kv, encKeyB64, { shop, accessToken, scope }) {
+export async function saveInstallRecord(
+  kv,
+  encKeyB64,
+  { shop, accessToken, scope, refreshToken = null, expiresInSec = null, installedAt = null },
+) {
   const enc = await encryptToken(encKeyB64, accessToken);
-  await kv.put(`install:${shop}`, JSON.stringify({ shop, enc, scope, installedAt: Date.now() }));
+  const encRefresh = refreshToken ? await encryptToken(encKeyB64, refreshToken) : null;
+  const now = Date.now();
+  await kv.put(
+    `install:${shop}`,
+    JSON.stringify({
+      shop,
+      enc,
+      encRefresh,
+      scope,
+      installedAt: installedAt ?? now,
+      tokenObtainedAt: now,
+      tokenExpiresAt: expiresInSec ? now + expiresInSec * 1000 : null,
+    }),
+  );
+  // Stage-2 scheduler: the KV has no list operation, so keep an
+  // explicit index of installed shops for /internal/tick to walk.
+  try {
+    const rawIndex = await kv.get('shops:index');
+    const index = rawIndex ? JSON.parse(rawIndex) : [];
+    if (Array.isArray(index) && !index.includes(shop)) {
+      index.push(shop);
+      await kv.put('shops:index', JSON.stringify(index));
+    }
+  } catch {
+    // Index maintenance must never break an install.
+  }
+}
+
+// Read an install record back (the appstore install flow's only token
+// consumer is the cloud execution engine below). Returns decrypted
+// tokens or null when the shop never installed / the record is broken.
+// Records written before 2026-12-23 have no encRefresh/tokenExpiresAt;
+// those come back as null and getValidAccessToken() treats them as
+// "freshness unknown" and refreshes via the token grants.
+export async function loadInstallRecord(kv, encKeyB64, shop) {
+  const raw = await kv.get(`install:${shop}`);
+  if (!raw) return null;
+  let rec;
+  try {
+    rec = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  let accessToken;
+  try {
+    accessToken = await decryptToken(encKeyB64, rec.enc);
+  } catch {
+    return null;
+  }
+  let refreshToken = null;
+  if (rec.encRefresh) {
+    try {
+      refreshToken = await decryptToken(encKeyB64, rec.encRefresh);
+    } catch {
+      refreshToken = null;
+    }
+  }
+  return {
+    shop,
+    accessToken,
+    refreshToken,
+    scope: rec.scope ?? '',
+    installedAt: rec.installedAt ?? 0,
+    tokenExpiresAt: typeof rec.tokenExpiresAt === 'number' ? rec.tokenExpiresAt : null,
+  };
 }
 
 export async function hasInstallRecord(kv, shop) {
@@ -567,7 +650,7 @@ function embeddedAppPage({ shop, clientId }) {
       `<meta name="shopify-api-key" content="${safeKey}">` +
       `<title>HandsOff</title>` +
       `<script src="https://cdn.shopify.com/shopifycloud/app-bridge.js"></script>` +
-      `<style>body{font-family:system-ui,sans-serif;max-width:720px;margin:40px auto;padding:0 20px;color:#222}h1{font-size:24px}h2{font-size:18px;margin:0 0 8px}h3{font-size:15px;margin:20px 0 8px}.muted{color:#666}.small{font-size:13px}.card{border:1px solid #ddd;border-radius:12px;padding:20px;margin:20px 0}label{display:block;margin:12px 0 4px;font-weight:600}input,select,textarea{font:inherit;width:100%;box-sizing:border-box;padding:8px;border:1px solid #bbb;border-radius:8px}button{font:inherit;padding:8px 16px;border:1px solid #888;border-radius:8px;background:#fff;cursor:pointer}button.primary{background:#111;color:#fff;border-color:#111}.row{border-top:1px solid #eee;padding:14px 0}.row:first-of-type{border-top:none}.row-head{display:flex;justify-content:space-between;gap:12px;align-items:flex-start}.row-title{font-weight:600}.pill{display:inline-block;font-size:12px;padding:2px 8px;border-radius:999px;border:1px solid #999;margin-left:8px}.pill.on{background:#e6f4ea;border-color:#34a853}.actions{display:flex;gap:8px;flex:none}.editor{margin-top:12px;background:#fafafa;border:1px solid #eee;border-radius:8px;padding:12px}.ok{color:#137333}</style>` +
+      `<style>body{font-family:system-ui,sans-serif;max-width:720px;margin:40px auto;padding:0 20px;color:#222}h1{font-size:24px}h2{font-size:18px;margin:0 0 8px}h3{font-size:15px;margin:20px 0 8px}.muted{color:#666}.small{font-size:13px}.card{border:1px solid #ddd;border-radius:12px;padding:20px;margin:20px 0}label{display:block;margin:12px 0 4px;font-weight:600}input,select,textarea{font:inherit;width:100%;box-sizing:border-box;padding:8px;border:1px solid #bbb;border-radius:8px}button{font:inherit;padding:8px 16px;border:1px solid #888;border-radius:8px;background:#fff;cursor:pointer}button.primary{background:#111;color:#fff;border-color:#111}.row{border-top:1px solid #eee;padding:14px 0}.row:first-of-type{border-top:none}.row-head{display:flex;justify-content:space-between;gap:12px;align-items:flex-start}.row-title{font-weight:600}.pill{display:inline-block;font-size:12px;padding:2px 8px;border-radius:999px;border:1px solid #999;margin-left:8px}.pill.on{background:#e6f4ea;border-color:#34a853}.actions{display:flex;gap:8px;flex:none}.editor{margin-top:12px;background:#fafafa;border:1px solid #eee;border-radius:8px;padding:12px}.ok{color:#137333}.warn{color:#b3261e}</style>` +
       `</head><body>` +
       `<div id="view-loading"><h1>HandsOff</h1><p>Connecting to your store…</p><p class="muted">This usually takes a few seconds.</p></div>` +
       `<div id="view-error" hidden><h1>HandsOff</h1><p>We could not verify your Shopify session yet.</p><p class="muted">Open HandsOff from the Apps menu in your Shopify admin, or try again here.</p><p><button id="retry" type="button">Try again</button></p></div>` +
@@ -580,7 +663,7 @@ function embeddedAppPage({ shop, clientId }) {
       `<label for="f-category">Product category</label><input id="f-category" type="text" maxlength="60" placeholder="e.g. Menswear">` +
       `<label for="f-lang">Content language</label><select id="f-lang"></select>` +
       `<p><button class="primary" type="submit">Save setup</button> <span id="setup-saved" class="muted"></span></p></form></section>` +
-      `<section class="card"><h2>Automations</h2><p class="muted">Turn automations on or off and adjust how they run. Changes save to your store right away.</p><div id="auto-list"></div>` +
+      `<section class="card"><h2>Automations</h2><p class="muted">Turn automations on or off and adjust how they run. Changes save to your store right away.</p><p id="auto-msg" class="small warn"></p><div id="auto-list"></div>` +
       `<h3>Add your own automation</h3><form id="create-form">` +
       `<label for="c-name">Name</label><input id="c-name" type="text" maxlength="80" required>` +
       `<label for="c-desc">What it does</label><input id="c-desc" type="text" maxlength="300">` +
@@ -590,24 +673,35 @@ function embeddedAppPage({ shop, clientId }) {
       `<script>(function(){` +
       `var LANGS=[['en','English'],['zh','中文'],['es','Español'],['fr','Français'],['de','Deutsch'],['ja','日本語'],['ko','한국어'],['pt','Português'],['it','Italiano'],['nl','Nederlands']];` +
       `var CUSTOM_SCHEDULES=['On event','Every 12 hours','Daily','Weekly on Monday','Weekly on Friday'];` +
+      `var CONFIG_GROUPS={` +
+      `'G':{title:'Supplier and stock settings',fields:[{k:'supplierEmail',l:'Supplier email',t:'email',ph:'supplier@example.com'},{k:'supplierName',l:'Supplier name',t:'text',ph:'e.g. Guangzhou Knit Co.'},{k:'lowStockCount',l:'Low stock threshold (units)',t:'number',ph:'Default 10'}]},` +
+      `'H':{title:'Report settings',fields:[{k:'storeName',l:'Store name (shown in report emails)',t:'text',ph:'Your store name'}]},` +
+      `'L':{title:'Retention settings',fields:[{k:'storeName',l:'Store name (shown in emails)',t:'text',ph:'Your store name'},{k:'offerText',l:'Comeback offer text (optional)',t:'text',ph:'Leave empty for no offer'}]},` +
+      `'F':{title:'Review request settings',fields:[{k:'reviewFormUrl',l:'Review form link',t:'text',ph:'REPLACE-WITH-YOUR-REVIEW-FORM-URL'},{k:'reviewAfterDeliveryDays',l:'Ask for a review after delivery (days)',t:'number',ph:'Default 7'},{k:'reviewDays',l:'No delivery date: days after the order',t:'number',ph:'Default 14'},{k:'reviewReminderDays',l:'Send the reminder after (days)',t:'number',ph:'Default 4'}]},` +
+      `'K':{title:'Acquisition settings',note:'The discount code, percent and days below are shared with Abandoned Cart Recovery.',fields:[{k:'featuredProductId',l:'Featured product ID',t:'text',ph:'15527664091443'},{k:'discountCode',l:'Discount code',t:'text',ph:'WELCOME10'},{k:'discountPercent',l:'Discount percent (%) — required',t:'number',ph:'e.g. 10'},{k:'discountDays',l:'Discount length (days)',t:'number',ph:'Default 7'}]},` +
+      `'E':{title:'Discount for the follow-up email (optional)',note:'These discount settings are shared with Weekly Acquisition Loop.',fields:[{k:'discountCode',l:'Discount code',t:'text',ph:'WELCOME10'},{k:'discountPercent',l:'Discount percent (%)',t:'number',ph:'e.g. 10'},{k:'discountDays',l:'Discount length (days)',t:'number',ph:'Default 7'},{k:'discountInSecondEmail',l:'Include the discount in the day-2 email',t:'checkbox'}]},` +
+      `'C':{title:'Support policy texts',note:'Replies are drafted and checked against these texts.',fields:[{k:'policyShipping',l:'Shipping policy',t:'textarea'},{k:'policyReturns',l:'Returns policy',t:'textarea'},{k:'policyRefund',l:'Refund policy',t:'textarea'},{k:'policyTone',l:'Reply tone',t:'textarea'},{k:'policyEscalation',l:'Escalation rules',t:'textarea'},{k:'policySizeGuide',l:'Size guide',t:'textarea'}]}};` +
       `var state=null;var bgFails=0;` +
       `function $(id){return document.getElementById(id);}` +
       `function sleep(ms){return new Promise(function(r){setTimeout(r,ms);});}` +
       `function withTimeout(p,ms){return Promise.race([p,new Promise(function(_,rej){setTimeout(function(){rej(new Error('timeout'));},ms);})]);}` +
       `async function bridgeToken(){var deadline=Date.now()+8000;while(Date.now()<deadline){try{if(window.shopify){if(typeof window.shopify.idToken==='function'){var t=await withTimeout(window.shopify.idToken(),5000);if(t)return t;}if(typeof window.shopify.id_token==='function'){var t2=await withTimeout(window.shopify.id_token(),5000);if(t2)return t2;}}}catch(e){}await sleep(200);}return null;}` +
       `async function getToken(allowUrl){var t=await bridgeToken();if(t)return t;if(allowUrl){try{return new URLSearchParams(location.search).get('id_token');}catch(e){}}return null;}` +
-      `async function api(path,opts,allowUrl){opts=opts||{};var token=await getToken(allowUrl);if(!token)throw new Error('no token');var headers={Authorization:'Bearer '+token};if(opts.exchange)headers['X-HandsOff-Exchange']='1';var init={method:opts.method||'GET',headers:headers};if(opts.body){headers['Content-Type']='application/json';init.body=JSON.stringify(opts.body);}var res=await withTimeout(fetch(path,init),12000);if(!res.ok)throw new Error('http '+res.status);return res.json();}` +
+      `async function api(path,opts,allowUrl){opts=opts||{};var token=await getToken(allowUrl);if(!token)throw new Error('no token');var headers={Authorization:'Bearer '+token};if(opts.exchange)headers['X-HandsOff-Exchange']='1';var init={method:opts.method||'GET',headers:headers};if(opts.body){headers['Content-Type']='application/json';init.body=JSON.stringify(opts.body);}var res=await withTimeout(fetch(path,init),12000);if(!res.ok){var err=new Error('http '+res.status);try{err.data=await res.json();}catch(_){}throw err;}return res.json();}` +
+      `function showAutoMsg(text){var m=$('auto-msg');if(m)m.textContent=text||'';}` +
       `function show(id){var views=['view-loading','view-error','view-app'];for(var i=0;i<views.length;i++)$(views[i]).hidden=views[i]!==id;}` +
       `function fillSelect(sel,values,current){sel.innerHTML='';values.forEach(function(v){var val=Array.isArray(v)?v[0]:v;var lab=Array.isArray(v)?v[1]:v;var o=document.createElement('option');o.value=val;o.textContent=lab;if(val===current)o.selected=true;sel.appendChild(o);});}` +
       `function render(s){state=s;var su=s.setup;$('f-email').value=su.notifyEmail||'';$('f-provider').value=su.aiProvider||'templates';$('f-category').value=su.category||'';fillSelect($('f-lang'),LANGS,su.contentLanguage||'en');$('setup-hint').textContent=su.complete?'Your setup is saved. You can change it any time.':'Finish these four settings so your automations know where to send results and how to write.';var list=$('auto-list');list.innerHTML='';s.automations.forEach(function(a){list.appendChild(autoRow(a));});}` +
-      `function autoRow(a){var row=document.createElement('div');row.className='row';var head=document.createElement('div');head.className='row-head';var main=document.createElement('div');var title=document.createElement('div');title.className='row-title';title.textContent=a.name;var pill=document.createElement('span');pill.className='pill'+(a.enabled?' on':'');pill.textContent=a.enabled?'On':'Off';title.appendChild(pill);main.appendChild(title);var desc=document.createElement('div');desc.className='muted';desc.textContent=a.desc||'';main.appendChild(desc);var meta=document.createElement('div');meta.className='muted small';meta.textContent=a.kind==='event'?'Runs automatically when the event happens':'Runs: '+a.schedule;if(a.notes)meta.textContent+=' · '+a.notes;main.appendChild(meta);head.appendChild(main);var actions=document.createElement('div');actions.className='actions';var tog=document.createElement('button');tog.type='button';tog.textContent=a.enabled?'Turn off':'Turn on';tog.addEventListener('click',function(){act({action:'toggle',id:a.id,enabled:!a.enabled});});actions.appendChild(tog);var ed=document.createElement('button');ed.type='button';ed.textContent='Edit';actions.appendChild(ed);head.appendChild(actions);row.appendChild(head);var editor=document.createElement('div');editor.className='editor';editor.hidden=true;ed.addEventListener('click',function(){editor.hidden=!editor.hidden;});buildEditor(editor,a);row.appendChild(editor);return row;}` +
+      `function autoRow(a){var row=document.createElement('div');row.className='row';var head=document.createElement('div');head.className='row-head';var main=document.createElement('div');var title=document.createElement('div');title.className='row-title';title.textContent=a.name;var pill=document.createElement('span');pill.className='pill'+(a.enabled?' on':'');pill.textContent=a.enabled?'On':'Off';title.appendChild(pill);main.appendChild(title);var desc=document.createElement('div');desc.className='muted';desc.textContent=a.desc||'';main.appendChild(desc);var meta=document.createElement('div');meta.className='muted small';meta.textContent=a.kind==='event'?'Runs automatically when the event happens':'Runs: '+a.schedule;if(a.notes)meta.textContent+=' · '+a.notes;main.appendChild(meta);if(a.configMissing&&a.configMissing.length){var warn=document.createElement('div');warn.className='small warn';warn.textContent='Needs setup first: a discount percent. Open Edit to set it — this automation cannot be turned on until then.';main.appendChild(warn);}head.appendChild(main);var actions=document.createElement('div');actions.className='actions';var tog=document.createElement('button');tog.type='button';tog.textContent=a.enabled?'Turn off':'Turn on';tog.addEventListener('click',function(){act({action:'toggle',id:a.id,enabled:!a.enabled});});actions.appendChild(tog);var ed=document.createElement('button');ed.type='button';ed.textContent='Edit';actions.appendChild(ed);head.appendChild(actions);row.appendChild(head);var editor=document.createElement('div');editor.className='editor';editor.hidden=true;ed.addEventListener('click',function(){editor.hidden=!editor.hidden;});buildEditor(editor,a);row.appendChild(editor);return row;}` +
       `function buildEditor(editor,a){if(!a.builtin){var nl=document.createElement('label');nl.textContent='Name';var ni=document.createElement('input');ni.type='text';ni.maxLength=80;ni.value=a.name;ni.id='e-name-'+a.id;editor.appendChild(nl);editor.appendChild(ni);var dl=document.createElement('label');dl.textContent='What it does';var di=document.createElement('input');di.type='text';di.maxLength=300;di.value=a.desc||'';di.id='e-desc-'+a.id;editor.appendChild(dl);editor.appendChild(di);}` +
       `if(a.schedules&&a.schedules.length){var sl=document.createElement('label');sl.textContent='Runs';var ss=document.createElement('select');ss.id='e-schedule-'+a.id;fillSelect(ss,a.schedules,a.schedule);editor.appendChild(sl);editor.appendChild(ss);}` +
+      `if(a.builtin&&(a.id==='C'||a.id==='D')){var mn=document.createElement('div');mn.className='small';if(a.inboundEmail){var mh=document.createElement('div');mh.className='row-title';mh.textContent='How customer email reaches this automation';mn.appendChild(mh);var ma=document.createElement('div');ma.style.fontWeight='600';ma.style.margin='4px 0';ma.textContent=a.inboundEmail;mn.appendChild(ma);var mt=document.createElement('div');mt.className='muted';mt.textContent=a.id==='C'?'Forward mail from your support inbox to this address, or use it as your public support address. Customer emails sent here are triaged automatically, and a draft reply is sent to your notification email for approval. Nothing is sent to customers without you.':'Forward mail from your support inbox to this address, or use it as your public support address. Customer emails sent here are checked against the order in Shopify, and a draft reply is sent to your notification email for approval. Nothing is sent to customers without you.';mn.appendChild(mt);}else{mn.className='muted small';mn.textContent='Email receiving is not switched on for this app yet, so this automation cannot pick up customer email.';}editor.appendChild(mn);}` +
+      `if(a.builtin&&CONFIG_GROUPS[a.id]){var grp=CONFIG_GROUPS[a.id];var gh=document.createElement('div');gh.className='row-title';gh.style.marginTop='16px';gh.textContent=grp.title;editor.appendChild(gh);if(grp.note){var gn=document.createElement('div');gn.className='muted small';gn.textContent=grp.note;editor.appendChild(gn);}grp.fields.forEach(function(f){var lb=document.createElement('label');lb.textContent=f.l;editor.appendChild(lb);var inp;if(f.t==='textarea'){inp=document.createElement('textarea');inp.rows=3;}else if(f.t==='checkbox'){inp=document.createElement('input');inp.type='checkbox';inp.style.width='auto';}else{inp=document.createElement('input');inp.type=f.t==='number'?'number':'text';if(f.ph)inp.placeholder=f.ph;}inp.id='cfg-'+a.id+'-'+f.k;var cur=state&&state.setup&&state.setup.config?state.setup.config[f.k]:null;if(f.t==='checkbox')inp.checked=cur===true;else inp.value=(cur===null||cur===undefined)?'':cur;editor.appendChild(inp);});if(a.configMissing&&a.configMissing.length){var kw=document.createElement('div');kw.className='small warn';kw.textContent='Discount percent is required: until it is set above, this automation cannot be turned on.';editor.appendChild(kw);}}` +
       `var tl=document.createElement('label');tl.textContent='Notes';var ti=document.createElement('input');ti.type='text';ti.maxLength=500;ti.value=a.notes||'';ti.id='e-notes-'+a.id;editor.appendChild(tl);editor.appendChild(ti);` +
-      `var p=document.createElement('p');var save=document.createElement('button');save.type='button';save.className='primary';save.textContent='Save changes';save.addEventListener('click',function(){var body={action:'update',id:a.id};var se=$('e-schedule-'+a.id);if(se)body.schedule=se.value;var ne=$('e-notes-'+a.id);if(ne)body.notes=ne.value;if(!a.builtin){var nm=$('e-name-'+a.id);if(nm)body.name=nm.value;var ds=$('e-desc-'+a.id);if(ds)body.desc=ds.value;}act(body);});p.appendChild(save);` +
+      `var p=document.createElement('p');var save=document.createElement('button');save.type='button';save.className='primary';save.textContent='Save changes';save.addEventListener('click',async function(){if(a.builtin&&CONFIG_GROUPS[a.id]){var sb={};CONFIG_GROUPS[a.id].fields.forEach(function(f){var el=$('cfg-'+a.id+'-'+f.k);if(!el)return;sb[f.k]=f.t==='checkbox'?el.checked:el.value;});try{var sc=await api('/api/app/setup',{method:'POST',body:sb},false);state=sc;}catch(e){showAutoMsg(e&&e.data&&e.data.reason?e.data.reason:'Could not save these settings. Check the values and try again.');return;}}var body={action:'update',id:a.id};var se=$('e-schedule-'+a.id);if(se)body.schedule=se.value;var ne=$('e-notes-'+a.id);if(ne)body.notes=ne.value;if(!a.builtin){var nm=$('e-name-'+a.id);if(nm)body.name=nm.value;var ds=$('e-desc-'+a.id);if(ds)body.desc=ds.value;}act(body);});p.appendChild(save);` +
       `if(!a.builtin){var del=document.createElement('button');del.type='button';del.textContent='Delete';del.addEventListener('click',function(){if(window.confirm('Delete this automation?'))act({action:'delete',id:a.id});});p.appendChild(del);}` +
       `editor.appendChild(p);}` +
-      `async function act(body){try{var s=await api('/api/app/automations',{method:'POST',body:body},false);render(s);}catch(e){try{var s2=await api('/api/app/state',{},false);render(s2);}catch(e2){show('view-error');}}}` +
+      `async function act(body){try{var s=await api('/api/app/automations',{method:'POST',body:body},false);showAutoMsg('');render(s);}catch(e){if(e&&e.data&&e.data.reason)showAutoMsg(e.data.reason);try{var s2=await api('/api/app/state',{},false);render(s2);}catch(e2){show('view-error');}}}` +
       `async function boot(){show('view-loading');var delays=[0,1500,3000,5000];for(var i=0;i<delays.length;i++){if(delays[i])await sleep(delays[i]);try{await api('/auth/session-check',{exchange:i===0},true);var s=await api('/api/app/state',{},true);render(s);show('view-app');bgFails=0;return;}catch(e){}}show('view-error');}` +
       `$('retry').addEventListener('click',function(){boot();});` +
       `$('setup-form').addEventListener('submit',async function(ev){ev.preventDefault();try{var s=await api('/api/app/setup',{method:'POST',body:{notifyEmail:$('f-email').value,aiProvider:$('f-provider').value,category:$('f-category').value,contentLanguage:$('f-lang').value}},false);render(s);$('setup-saved').textContent='Saved.';}catch(e){$('setup-saved').textContent='Could not save. Check the email address and try again.';}});` +
@@ -714,10 +808,10 @@ export function mergeAppState(stored) {
   return base;
 }
 
-export function presentAppState(shop, state) {
+export function presentAppState(shop, state, env) {
   const automations = AUTOMATION_CATALOG.map((c) => {
     const ov = state.overrides[c.id] ?? {};
-    return {
+    const entry = {
       id: c.id,
       name: c.name,
       desc: c.desc,
@@ -728,6 +822,20 @@ export function presentAppState(shop, state) {
       notes: typeof ov.notes === 'string' ? ov.notes : '',
       enabled: typeof ov.enabled === 'boolean' ? ov.enabled : c.defEnabled,
     };
+    // K cannot run without a discount percent (the source workflow
+    // has no default for it and the executor fails closed), so the
+    // page is told explicitly instead of the automation silently
+    // never sending — and the toggle endpoint refuses to enable it.
+    if (c.id === 'K' && !discountPercentConfigured(state.setup)) {
+      entry.configMissing = ['discountPercent'];
+    }
+    // C/D receive customer email at this store's own address on our
+    // mailbox (stage 4: MAIL_USER + "+store-<tag>"); the page shows
+    // the address in their editors. Null until mail is configured.
+    if (c.id === 'C' || c.id === 'D') {
+      entry.inboundEmail = env && env.MAIL_USER ? storeInboxAddress(env.MAIL_USER, shop) : null;
+    }
+    return entry;
   });
   for (const c of state.customs) {
     automations.push({
@@ -751,6 +859,7 @@ export function presentAppState(shop, state) {
       category: state.setup.category,
       contentLanguage: state.setup.contentLanguage,
       complete: state.setup.savedAt > 0,
+      config: presentSetupConfig(state.setup),
     },
     automations,
   };
@@ -792,7 +901,68 @@ async function handleAppState(request, env) {
     return json({ ok: false, code: 'RATE_LIMITED' }, 429);
   }
   const state = await loadAppState(env.OAUTH_STORE, shop);
-  return json(presentAppState(shop, state));
+  return json(presentAppState(shop, state, env));
+}
+
+// ---------------------------------------------------------------------
+// Per-automation setup fields (stage 3, 2026-12-23). Stage 2 wired the
+// executors to read these keys from appstate setup.* through the
+// seamStr / seamNum seams; this whitelist is exactly what the embedded
+// page may write. Keys not listed here are never stored. An empty
+// value clears the key, returning the automation to its source
+// default. Defaults / required-ness mirror the source workflow JSONs
+// and the desktop wizard's substitutions — noted per field.
+// ---------------------------------------------------------------------
+const SETUP_CONFIG_FIELDS = [
+  // G — Inventory Alert + Supplier Email
+  { key: 'supplierEmail', type: 'email', max: 120 },
+  { key: 'supplierName', type: 'string', max: 120 },
+  { key: 'lowStockCount', type: 'int', min: 0, max: 100000 }, // wizard default 10 when unset
+  // H / L (and F's email signature) — store display name
+  { key: 'storeName', type: 'string', max: 120 },
+  // F — Review Follow-up + Weekly Summary
+  { key: 'reviewFormUrl', type: 'string', max: 300 },
+  { key: 'reviewAfterDeliveryDays', type: 'int', min: 0, max: 365 }, // source fallback 7
+  { key: 'reviewDays', type: 'int', min: 0, max: 365 }, // source fallback 14
+  { key: 'reviewReminderDays', type: 'int', min: 0, max: 365 }, // source fallback 4
+  // L — Customer Retention
+  { key: 'offerText', type: 'string', max: 500 },
+  // K — Weekly Acquisition Loop, plus the discount settings E and K share
+  { key: 'featuredProductId', type: 'digits', max: 30 }, // factory value 15527664091443 when unset
+  { key: 'discountCode', type: 'string', max: 60 }, // K seam default 'WELCOME10'
+  { key: 'discountPercent', type: 'int', min: 1, max: 100 }, // REQUIRED for K: source has no default
+  { key: 'discountDays', type: 'int', min: 1, max: 365 }, // K seam default 7
+  { key: 'discountInSecondEmail', type: 'bool' }, // E seam
+  // C — Support Triage + Draft Reply policy texts
+  { key: 'policyShipping', type: 'text', max: 4000 },
+  { key: 'policyReturns', type: 'text', max: 4000 },
+  { key: 'policyRefund', type: 'text', max: 4000 },
+  { key: 'policyTone', type: 'text', max: 4000 },
+  { key: 'policyEscalation', type: 'text', max: 4000 },
+  { key: 'policySizeGuide', type: 'text', max: 4000 },
+];
+
+function presentSetupConfig(setup) {
+  const out = {};
+  for (const f of SETUP_CONFIG_FIELDS) {
+    const v = setup ? setup[f.key] : undefined;
+    out[f.key] = v === undefined ? null : v;
+  }
+  return out;
+}
+
+// K's discount percent is the one config value with no source
+// default: without it the executor fails closed, so the page gates
+// enabling K on it (presentAppState flags it, the toggle refuses).
+function discountPercentConfigured(setup) {
+  if (!setup) return false;
+  const v = setup.discountPercent;
+  if (typeof v === 'number') return Number.isInteger(v) && v >= 1 && v <= 100;
+  if (typeof v === 'string' && v.trim()) {
+    const n = Number(v);
+    return Number.isInteger(n) && n >= 1 && n <= 100;
+  }
+  return false;
 }
 
 async function handleAppSetup(request, env) {
@@ -805,22 +975,70 @@ async function handleAppSetup(request, env) {
   if (!body || typeof body !== 'object') {
     return json({ ok: false, code: 'BAD_REQUEST', reason: '需要 JSON 请求体。' }, 400);
   }
-  const notifyEmail = cleanStr(body.notifyEmail, 120);
-  if (notifyEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(notifyEmail)) {
-    return json({ ok: false, code: 'BAD_EMAIL', reason: 'Notification email is not a valid email address.' }, 400);
-  }
-  const aiProvider = AI_PROVIDERS.includes(body.aiProvider) ? body.aiProvider : 'templates';
-  const contentLanguage = CONTENT_LANGS.includes(body.contentLanguage) ? body.contentLanguage : 'en';
   const state = await loadAppState(env.OAUTH_STORE, shop);
-  state.setup = {
-    notifyEmail,
-    aiProvider,
-    category: cleanStr(body.category, 60),
-    contentLanguage,
-    savedAt: Date.now(),
-  };
+  const setup = { ...state.setup };
+  // Partial merge: only keys the caller actually sent are touched.
+  // (The pre-stage-3 handler replaced the whole setup object, which
+  // silently discarded every seam field an executor reads.)
+  let touchedBase = false;
+  if (body.notifyEmail !== undefined) {
+    const notifyEmail = cleanStr(body.notifyEmail, 120);
+    if (notifyEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(notifyEmail)) {
+      return json({ ok: false, code: 'BAD_EMAIL', reason: 'Notification email is not a valid email address.' }, 400);
+    }
+    setup.notifyEmail = notifyEmail;
+    touchedBase = true;
+  }
+  if (body.aiProvider !== undefined) {
+    setup.aiProvider = AI_PROVIDERS.includes(body.aiProvider) ? body.aiProvider : 'templates';
+    touchedBase = true;
+  }
+  if (body.category !== undefined) {
+    setup.category = cleanStr(body.category, 60);
+    touchedBase = true;
+  }
+  if (body.contentLanguage !== undefined) {
+    setup.contentLanguage = CONTENT_LANGS.includes(body.contentLanguage) ? body.contentLanguage : 'en';
+    touchedBase = true;
+  }
+  for (const f of SETUP_CONFIG_FIELDS) {
+    if (body[f.key] === undefined) continue;
+    const raw = body[f.key];
+    if (raw === null || (typeof raw === 'string' && !raw.trim())) {
+      delete setup[f.key];
+      continue;
+    }
+    if (f.type === 'bool') {
+      if (typeof raw !== 'boolean') {
+        return json({ ok: false, code: 'BAD_CONFIG', reason: `${f.key} must be true or false.` }, 400);
+      }
+      setup[f.key] = raw;
+    } else if (f.type === 'int') {
+      const n = typeof raw === 'number' ? raw : (typeof raw === 'string' ? Number(raw.trim()) : NaN);
+      if (!Number.isInteger(n) || n < f.min || n > f.max) {
+        return json({ ok: false, code: 'BAD_CONFIG', reason: `${f.key} must be a whole number between ${f.min} and ${f.max}.` }, 400);
+      }
+      setup[f.key] = n;
+    } else if (f.type === 'email') {
+      const v = cleanStr(raw, f.max);
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) {
+        return json({ ok: false, code: 'BAD_EMAIL', reason: `${f.key} is not a valid email address.` }, 400);
+      }
+      setup[f.key] = v;
+    } else if (f.type === 'digits') {
+      const v = cleanStr(raw, f.max);
+      if (!/^\d+$/.test(v)) {
+        return json({ ok: false, code: 'BAD_CONFIG', reason: `${f.key} must be a numeric product ID.` }, 400);
+      }
+      setup[f.key] = v;
+    } else {
+      setup[f.key] = cleanStr(raw, f.max);
+    }
+  }
+  if (touchedBase) setup.savedAt = Date.now();
+  state.setup = setup;
   await saveAppState(env.OAUTH_STORE, shop, state);
-  return json(presentAppState(shop, state));
+  return json(presentAppState(shop, state, env));
 }
 
 async function handleAppAutomations(request, env) {
@@ -856,7 +1074,7 @@ async function handleAppAutomations(request, env) {
       createdAt: Date.now(),
     });
     await saveAppState(env.OAUTH_STORE, shop, state);
-    return json(presentAppState(shop, state));
+    return json(presentAppState(shop, state, env));
   }
 
   if (!catalogById.has(id) && !custom) {
@@ -867,10 +1085,21 @@ async function handleAppAutomations(request, env) {
     if (typeof body.enabled !== 'boolean') {
       return json({ ok: false, code: 'BAD_REQUEST', reason: 'enabled must be a boolean.' }, 400);
     }
+    // K gate: the source workflow has no default for the discount
+    // percent and the executor fails closed without it, so enabling
+    // K before it is set would produce a silently dead automation.
+    // Refuse with a plain reason the page shows to the merchant.
+    if (body.enabled === true && !custom && id === 'K' && !discountPercentConfigured(state.setup)) {
+      return json({
+        ok: false,
+        code: 'NEEDS_CONFIG',
+        reason: 'Set a discount percent for Weekly Acquisition Loop first (open Edit on that automation). Without one, it cannot create its discount code and will not send its weekly pack.',
+      }, 400);
+    }
     if (custom) custom.enabled = body.enabled;
     else state.overrides[id] = { ...(state.overrides[id] ?? {}), enabled: body.enabled };
     await saveAppState(env.OAUTH_STORE, shop, state);
-    return json(presentAppState(shop, state));
+    return json(presentAppState(shop, state, env));
   }
 
   if (body.action === 'update') {
@@ -891,7 +1120,7 @@ async function handleAppAutomations(request, env) {
       state.overrides[id] = ov;
     }
     await saveAppState(env.OAUTH_STORE, shop, state);
-    return json(presentAppState(shop, state));
+    return json(presentAppState(shop, state, env));
   }
 
   if (body.action === 'delete') {
@@ -900,7 +1129,7 @@ async function handleAppAutomations(request, env) {
     }
     state.customs = state.customs.filter((c) => c.id !== id);
     await saveAppState(env.OAUTH_STORE, shop, state);
-    return json(presentAppState(shop, state));
+    return json(presentAppState(shop, state, env));
   }
 
   return json({ ok: false, code: 'BAD_ACTION', reason: 'Unknown action.' }, 400);
@@ -978,6 +1207,8 @@ const missing = REQUIRED_SCOPES.filter((s) => !granted.has(s) && !(s.startsWith(
     shop,
     accessToken: exchanged.accessToken,
     scope: exchanged.scope,
+    refreshToken: exchanged.refreshToken,
+    expiresInSec: exchanged.expiresInSec,
   });
   if (rec.wizardCallback === 'appstore') {
     const done = new URL('/auth/done', new URL(request.url).origin);
@@ -1028,6 +1259,4416 @@ async function handleShopifyWebhook(request, env) {
   return json({ ok: true });
 }
 
+// ===========================================================================
+// Cloud execution engine (added 2026-12-23 for app-review item 2.1.1).
+//
+// Until now the embedded page's Turn on only flipped an `enabled` flag
+// in the shop's appstate record and NOTHING consumed that flag: the app
+// subscribed to no product/order events and the declared executor (the
+// merchant's own n8n) never receives a token on the App Store install
+// path, so a reviewer's test of automations A and J could only ever see
+// silence. This section is the missing executor, running in the backend
+// itself:
+//
+//   Shopify webhook (products/create | orders/create)
+//     -> HMAC check -> appstate switch for A / J
+//     -> the shop's stored install token (refreshed when stale)
+//     -> A: generate a description with workflow A's own logic and
+//        write it back to the product (REST PUT + read-back verify)
+//     -> J: compute LTV/risk with workflow J's own logic and email the
+//        alert to the setup notification address via sendMail()
+//
+// Generation logic, prompts, parse/validation rules, the template
+// fallback, the HTML sanitizer and the LTV/risk code are ported from
+// workflows/workflow-a-auto-product-description.json and
+// workflows/workflow-j-new-order-alert.json — same words, same rules,
+// different runtime. Deliberate omissions vs the n8n originals, all
+// because they belong to the merchant's own infrastructure which the
+// cloud model does not have: Google Sheets run-logging, the Telegram
+// channel in J, and workflow A's detail-image gallery (its shipped
+// image list is a per-installation fixture pointing at a localhost
+// test server; with no images the node's own rule is "plain
+// description unchanged").
+// ===========================================================================
+
+const ADMIN_API_VERSION = '2026-10';
+const TOKEN_REFRESH_MARGIN_MS = 5 * 60 * 1000;
+
+export async function validateWebhookHmacAny(rawBody, hmacHeader, env) {
+  for (const c of clientSecretCandidates(env)) {
+    if (await validateWebhookHmac(rawBody, hmacHeader, c.secret)) return c.label;
+  }
+  return 'none';
+}
+
+function automationEnabled(state, id) {
+  const cat = AUTOMATION_CATALOG.find((c) => c.id === id);
+  if (!cat) return false;
+  const ov = state.overrides[id] ?? {};
+  return typeof ov.enabled === 'boolean' ? ov.enabled : cat.defEnabled;
+}
+
+async function tryTokenGrant(shop, body) {
+  try {
+    return await postAccessToken(shop, body);
+  } catch {
+    return null;
+  }
+}
+
+// Resolve a usable Admin API token for a shop from its install record.
+// Fresh stored token wins. Otherwise refresh BEFORE use, in order:
+//   1. refresh_token grant (stored at install by the expiring exchange)
+//   2. client_credentials grant — Workflow 0's precedent for this app
+//      (E2E-verified 2026-12-14); also the rescue path for pre-expiring
+//      install records that hold no refresh token.
+// A successful grant is persisted back into the install record. If both
+// grants fail, the stored token is returned as a last resort (legacy
+// records) rather than hard-failing the automation.
+export async function getValidAccessToken(env, shop, forceRefresh = false) {
+  const kv = env.OAUTH_STORE;
+  const key = await encKeyB64(env);
+  const rec = await loadInstallRecord(kv, key, shop);
+  if (!rec) return null;
+  if (
+    !forceRefresh &&
+    rec.tokenExpiresAt &&
+    rec.tokenExpiresAt - Date.now() > TOKEN_REFRESH_MARGIN_MS
+  ) {
+    return rec.accessToken;
+  }
+  const clientId = requireEnv(env, 'SHOPIFY_CLIENT_ID');
+  const clientSecret = requireEnv(env, 'SHOPIFY_CLIENT_SECRET');
+  const grants = [];
+  if (rec.refreshToken) {
+    grants.push({
+      grant_type: 'refresh_token',
+      client_id: clientId,
+      client_secret: clientSecret,
+      refresh_token: rec.refreshToken,
+    });
+  }
+  grants.push({ grant_type: 'client_credentials', client_id: clientId, client_secret: clientSecret });
+  for (const body of grants) {
+    const data = await tryTokenGrant(shop, body);
+    if (data && data.access_token) {
+      await saveInstallRecord(kv, key, {
+        shop,
+        accessToken: data.access_token,
+        scope: typeof data.scope === 'string' ? data.scope : rec.scope,
+        refreshToken: typeof data.refresh_token === 'string' ? data.refresh_token : rec.refreshToken,
+        expiresInSec: Number(data.expires_in) > 0 ? Number(data.expires_in) : null,
+        installedAt: rec.installedAt || null,
+      });
+      console.log(`token refreshed shop=${shop} grant=${body.grant_type}`);
+      return data.access_token;
+    }
+  }
+  console.log(`token refresh unavailable shop=${shop}; falling back to stored token`);
+  return rec.accessToken;
+}
+
+async function shopifyAdminFetch(env, shop, path, init = {}) {
+  const attempt = async (forceRefresh) => {
+    const token = await getValidAccessToken(env, shop, forceRefresh);
+    if (!token) return null;
+    return fetch(`https://${shop}${path}`, {
+      ...init,
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Shopify-Access-Token': token,
+        ...(init.headers ?? {}),
+      },
+    });
+  };
+  let res = await attempt(false);
+  if (res && res.status === 401) {
+    console.log(`admin api 401 shop=${shop} path=${path}; forcing token refresh + one retry`);
+    res = await attempt(true);
+  }
+  return res;
+}
+
+// ---------------------------------------------------------------------
+// Gmail transport (stage 4, 2026-12-23) — our own Google mailbox is
+// the mail channel of record: the Gmail API sends for sendMail
+// (below) and receives for the C/D store-inbox polling further down.
+//
+// Auth is OAuth2, NOT basic auth: this account (jesusyhy@gmail.com)
+// cannot create Google app passwords — the app-password settings
+// page states the account does not support that setting — so the
+// SMTP/IMAP app-password route is dead for us. Instead the backend
+// holds a long-lived OAuth refresh token and exchanges it for
+// short-lived access tokens (cached in memory, re-exchanged when
+// expired or when the API answers 401). Credentials come only from
+// env: MAIL_USER + GMAIL_CLIENT_ID + GMAIL_CLIENT_SECRET +
+// GMAIL_REFRESH_TOKEN. No credential is ever written to code, logs
+// or storage. All Gmail traffic is plain HTTPS through the global
+// fetch, which is also how the tests stub it.
+// ---------------------------------------------------------------------
+
+function gmailCredentials(env) {
+  const user = typeof env.MAIL_USER === 'string' ? env.MAIL_USER.trim() : '';
+  const clientId = typeof env.GMAIL_CLIENT_ID === 'string' ? env.GMAIL_CLIENT_ID.trim() : '';
+  const clientSecret = typeof env.GMAIL_CLIENT_SECRET === 'string' ? env.GMAIL_CLIENT_SECRET.trim() : '';
+  const refreshToken = typeof env.GMAIL_REFRESH_TOKEN === 'string' ? env.GMAIL_REFRESH_TOKEN.trim() : '';
+  return user && clientId && clientSecret && refreshToken
+    ? { user, clientId, clientSecret, refreshToken }
+    : null;
+}
+
+// Access-token cache: one mailbox, one entry. Keyed by the refresh
+// token itself so a different env (tests, a rotated token) can never
+// be served a token minted for another credential set.
+const gmailTokenCache = { key: null, token: null, expiresAt: 0 };
+
+async function getGmailAccessToken(env, forceRefresh = false) {
+  const creds = gmailCredentials(env);
+  if (!creds) {
+    throw new Error('Gmail is not configured (MAIL_USER / GMAIL_CLIENT_ID / GMAIL_CLIENT_SECRET / GMAIL_REFRESH_TOKEN).');
+  }
+  if (!forceRefresh && gmailTokenCache.key === creds.refreshToken && gmailTokenCache.token && gmailTokenCache.expiresAt > Date.now()) {
+    return gmailTokenCache.token;
+  }
+  const form = new URLSearchParams({
+    client_id: creds.clientId,
+    client_secret: creds.clientSecret,
+    refresh_token: creds.refreshToken,
+    grant_type: 'refresh_token',
+  });
+  const res = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: form,
+  });
+  const data = await res.json().catch(() => null);
+  if (!res.ok || !data || !data.access_token) {
+    throw new Error(`Gmail token exchange failed: status ${res.status}`);
+  }
+  gmailTokenCache.key = creds.refreshToken;
+  gmailTokenCache.token = data.access_token;
+  // One minute of safety margin under the stated lifetime.
+  gmailTokenCache.expiresAt = Date.now() + Math.max(120, Number(data.expires_in) || 3600) * 1000 - 60000;
+  return gmailTokenCache.token;
+}
+
+// One Gmail API call with a bearer token; a 401 forces one token
+// re-exchange and one retry (a cached token can be revoked or expire
+// early). Throws on any non-2xx — callers decide what a failure
+// means in their context.
+async function gmailApi(env, path, init = {}) {
+  const attempt = async (force) => {
+    const token = await getGmailAccessToken(env, force);
+    return fetch(`https://gmail.googleapis.com/gmail/v1${path}`, {
+      method: init.method || 'GET',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: init.body ? JSON.stringify(init.body) : undefined,
+    });
+  };
+  let res = await attempt(false);
+  if (res.status === 401) res = await attempt(true);
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    const detail = data && data.error && data.error.message ? ` ${String(data.error.message).slice(0, 120)}` : '';
+    throw new Error(`Gmail API ${path.split('?')[0]} failed: status ${res.status}${detail}`);
+  }
+  return data;
+}
+
+function encodeMailHeaderValue(value) {
+  const s = String(value ?? '');
+  if (/^[\x20-\x7e]*$/.test(s)) return s;
+  return `=?UTF-8?B?${Buffer.from(s, 'utf8').toString('base64')}?=`;
+}
+
+// Sends one message through the Gmail API (users.messages.send):
+// the RFC822 message is built here and carried base64url-encoded in
+// the `raw` field, as the API requires. From is MAIL_USER, displayed
+// as env.MAIL_FROM_NAME when set.
+async function sendMailViaGmailApi(env, { to, subject, text }) {
+  const creds = gmailCredentials(env);
+  const fromName = typeof env.MAIL_FROM_NAME === 'string' ? env.MAIL_FROM_NAME.trim() : '';
+  const from = fromName ? `${encodeMailHeaderValue(fromName)} <${creds.user}>` : creds.user;
+  const bodyB64 = Buffer.from(String(text ?? ''), 'utf8').toString('base64').replace(/(.{76})/g, '$1\r\n');
+  const rawMessage =
+    `From: ${from}\r\n` +
+    `To: ${to}\r\n` +
+    `Subject: ${encodeMailHeaderValue(subject)}\r\n` +
+    'MIME-Version: 1.0\r\n' +
+    'Content-Type: text/plain; charset=UTF-8\r\n' +
+    'Content-Transfer-Encoding: base64\r\n' +
+    '\r\n' +
+    bodyB64;
+  const raw = Buffer.from(rawMessage, 'utf8').toString('base64')
+    .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  await gmailApi(env, '/users/me/messages/send', { method: 'POST', body: { raw } });
+}
+
+// sendMail — the single outbound-mail function for the whole backend
+// (workflow J alerts + workflow A failure alerts). Transport order:
+//   1. env.MAIL_SEND (function) — injected by tests / future wiring.
+//   2. Gmail API (env.MAIL_USER + GMAIL_CLIENT_ID + GMAIL_CLIENT_SECRET
+//      + GMAIL_REFRESH_TOKEN) — our own Google mailbox, OAuth2
+//      (stage 4, see above).
+//   3. Resend   (env.RESEND_API_KEY)   — POST https://api.resend.com/emails
+//   4. SendGrid (env.SENDGRID_API_KEY) — POST https://api.sendgrid.com/v3/mail/send
+//   5. log-only — no provider configured: the full message goes to the
+//      function log and the result reports delivered=false. When a
+//      provider is wired, MAIL_FROM must be a sender on a domain
+//      verified with that provider (Resend/SendGrid only).
+export async function sendMail(env, { to, subject, text }) {
+  if (!to) return { ok: false, transport: 'none', reason: 'no recipient' };
+  if (typeof env.MAIL_SEND === 'function') {
+    await env.MAIL_SEND({ to, subject, text });
+    return { ok: true, transport: 'injected' };
+  }
+  const creds = gmailCredentials(env);
+  if (creds) {
+    try {
+      await sendMailViaGmailApi(env, { to, subject, text });
+      return { ok: true, transport: 'gmail-api' };
+    } catch (e) {
+      console.log(`mail gmail-api failed err=${String(e?.message ?? e).slice(0, 200)}`);
+      return { ok: false, transport: 'gmail-api', reason: String(e?.message ?? e).slice(0, 200) };
+    }
+  }
+  const from = env.MAIL_FROM || 'HandsOff <onboarding@resend.dev>';
+  if (env.RESEND_API_KEY) {
+    const res = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${env.RESEND_API_KEY}` },
+      body: JSON.stringify({ from, to: [to], subject, text }),
+    });
+    if (!res.ok) {
+      console.log(`mail resend failed status=${res.status} body=${(await res.text().catch(() => '')).slice(0, 200)}`);
+      return { ok: false, transport: 'resend', reason: `provider status ${res.status}` };
+    }
+    return { ok: true, transport: 'resend' };
+  }
+  if (env.SENDGRID_API_KEY) {
+    const res = await fetch('https://api.sendgrid.com/v3/mail/send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${env.SENDGRID_API_KEY}` },
+      body: JSON.stringify({
+        personalizations: [{ to: [{ email: to }] }],
+        from: { email: from.replace(/^.*<([^>]+)>.*$/, '$1'), name: 'HandsOff' },
+        subject,
+        content: [{ type: 'text/plain', value: text }],
+      }),
+    });
+    if (!(res.status === 202 || res.ok)) {
+      console.log(`mail sendgrid failed status=${res.status} body=${(await res.text().catch(() => '')).slice(0, 200)}`);
+      return { ok: false, transport: 'sendgrid', reason: `provider status ${res.status}` };
+    }
+    return { ok: true, transport: 'sendgrid' };
+  }
+  console.log(`mail (log-only transport) to=${to} subject=${JSON.stringify(subject)}\n${text}`);
+  return { ok: false, transport: 'log', reason: 'no mail provider configured' };
+}
+
+// ---------------------------------------------------------------------
+// Workflow A — Auto Product Description (ported logic)
+// ---------------------------------------------------------------------
+
+// PROMPT v1.1 — Product Description, verbatim from workflow A's
+// "Claude Generate Description" / "Gemini Generate Description" nodes.
+const DESCRIPTION_SYSTEM_PROMPT = `PROMPT v1.1 — Product Description
+
+Write a 60-80 word product description for this Shopify product. Focus on benefits, not features. Plain English, no hype, no emojis. Use ONLY the facts given — never invent fabric, fit, care, or origin details. If selling points are given, work them into the description. If a use scenario is given, write the description for that scenario and include its key words. If a fact is not in the product data, do not mention it.
+
+Return ONLY a JSON object with exactly these keys: {"description": string (the description in HTML, one paragraph, 60-80 words), "refused": boolean, "refusal_reason": string}. If you do not have enough information to write a good description, set refused to true, description to an empty string, and refusal_reason to one sentence saying what is missing. Otherwise refused is false and refusal_reason is an empty string.`;
+
+function tagList(tags) {
+  return (Array.isArray(tags) ? tags : String(tags || '').split(','))
+    .map((t) => String(t).trim())
+    .filter(Boolean);
+}
+
+// The user-message facts block, built exactly like workflow A's prompt
+// bodies (sp:/sc: tag extraction, prefix stripping, Tags: exclusions).
+function productFactsText(product) {
+  const tags = tagList(product.tags);
+  const selling = tags.filter((t) => t.startsWith('sp:')).map((t) => t.slice(3).trim()).join('; ');
+  const scenario = tags.filter((t) => t.startsWith('sc:')).map((t) => t.slice(3).trim()).join('; ');
+  const plain = tags.filter((t) => !t.startsWith('sp:') && !t.startsWith('sc:')).join(', ');
+  const price = product.variants && product.variants[0] ? product.variants[0].price : '';
+  return (
+    `Product title: ${product.title ?? ''}\n` +
+    `Product type: ${product.product_type ?? ''}\n` +
+    `Vendor: ${product.vendor ?? ''}\n` +
+    `Selling points: ${selling}\n` +
+    `Use scenario: ${scenario}\n` +
+    `Tags: ${plain}\n` +
+    `Price (USD): ${price ?? ''}`
+  );
+}
+
+async function callClaudeDescription(env, product) {
+  const key = env.ANTHROPIC_API_KEY;
+  if (!key) throw new Error('No AI key configured (template mode).');
+  const res = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': key,
+      'anthropic-version': '2023-06-01',
+    },
+    body: JSON.stringify({
+      model: env.HANDSOFF_CLAUDE_MODEL || 'claude-opus-5-5',
+      max_tokens: 1024,
+      system: DESCRIPTION_SYSTEM_PROMPT,
+      messages: [{ role: 'user', content: productFactsText(product) }],
+      output_config: {
+        format: {
+          type: 'json_schema',
+          schema: {
+            type: 'object',
+            properties: {
+              description: { type: 'string' },
+              refused: { type: 'boolean' },
+              refusal_reason: { type: 'string' },
+            },
+            required: ['description', 'refused', 'refusal_reason'],
+            additionalProperties: false,
+          },
+        },
+      },
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(`Claude API ${res.status}: ${(await res.text().catch(() => '')).slice(0, 200)}`);
+  }
+  return res.json();
+}
+
+async function callGeminiDescription(env, product) {
+  const key = env.GEMINI_API_KEY;
+  if (!key) throw new Error('No AI key configured (template mode).');
+  const model = env.HANDSOFF_GEMINI_MODEL || 'gemini-4-carbon';
+  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+    body: JSON.stringify({
+      contents: [{ role: 'user', parts: [{ text: productFactsText(product) }] }],
+      systemInstruction: { parts: [{ text: DESCRIPTION_SYSTEM_PROMPT }] },
+      generationConfig: {
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: 'OBJECT',
+          properties: {
+            description: { type: 'STRING' },
+            refused: { type: 'BOOLEAN' },
+            refusal_reason: { type: 'STRING' },
+          },
+          propertyOrdering: ['description', 'refused', 'refusal_reason'],
+          required: ['description', 'refused', 'refusal_reason'],
+        },
+        maxOutputTokens: 8192,
+      },
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(`Gemini API ${res.status}: ${(await res.text().catch(() => '')).slice(0, 200)}`);
+  }
+  return res.json();
+}
+
+// Scenario helpers — ported from workflow A's "Parse Description" node.
+function extractScenario(tags) {
+  const found = tagList(tags).filter((t) => t.startsWith('sc:')).map((t) => t.slice(3).trim()).filter(Boolean);
+  return found.length ? found[0] : '';
+}
+function scenarioKeywords(scenario) {
+  const s = String(scenario || '').trim();
+  if (!s) return [];
+  const keys = [];
+  for (const t of s.split(/[^A-Za-z0-9]+/)) if (t.length >= 3) keys.push(t);
+  const cjk = s.replace(/[^\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]+/g, '');
+  for (let i = 0; i + 1 < cjk.length; i++) keys.push(cjk.slice(i, i + 2));
+  return [...new Set(keys)];
+}
+function descriptionHasScenarioKeyword(description, scenario) {
+  const keys = scenarioKeywords(scenario);
+  if (!keys.length) return true;
+  const text = String(description || '').replace(/<[^>]*>/g, ' ').toLowerCase();
+  return keys.some((k) => text.includes(k.toLowerCase()));
+}
+function wordCount(html) {
+  const text = String(html || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+  return text ? text.split(' ').length : 0;
+}
+
+// "Parse Description" node, ported. `attempt` is the 0-based generation
+// attempt within this run and replaces the node's workflow-static-data
+// retry counter (same rule: a scenario-keyword miss retries the AI
+// generation at most once, then becomes a parse error that falls
+// through to the template).
+function parseDescriptionResponse(item, product, attempt) {
+  let raw = '';
+  let modelRefused = false;
+  let refusalMessage = '';
+  if (Array.isArray(item.content)) {
+    const textBlock = item.content.find((b) => b && b.type === 'text');
+    raw = (textBlock && textBlock.text) || '';
+    if (item.stop_reason === 'refusal') {
+      modelRefused = true;
+      refusalMessage = 'AI refused the request (stop_reason: refusal).';
+    }
+  } else if (Array.isArray(item.candidates)) {
+    const parts = (item.candidates[0] && item.candidates[0].content && item.candidates[0].content.parts) || [];
+    const textPart = parts.find((p) => p && typeof p.text === 'string');
+    raw = (textPart && textPart.text) || '';
+    const finish = item.candidates[0] && item.candidates[0].finishReason;
+    if (finish === 'SAFETY') {
+      modelRefused = true;
+      refusalMessage = 'AI refused the request (finishReason: SAFETY).';
+    }
+  } else if (item.promptFeedback && item.promptFeedback.blockReason) {
+    modelRefused = true;
+    refusalMessage = 'AI refused the request (blockReason: ' + item.promptFeedback.blockReason + ').';
+  }
+  raw = raw.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
+  let parsed = null;
+  let parse_error = false;
+  let parse_error_message = '';
+  if (modelRefused) {
+    parse_error = true;
+    parse_error_message = refusalMessage;
+  } else {
+    try { parsed = JSON.parse(raw); }
+    catch (e) { parse_error = true; parse_error_message = 'AI reply was not valid JSON: ' + e.message; }
+  }
+  let description = '';
+  let refused = false;
+  let refusal_reason = '';
+  if (!parse_error) {
+    if (typeof parsed !== 'object' || parsed === null || typeof parsed.description !== 'string' || typeof parsed.refused !== 'boolean') {
+      parse_error = true;
+      parse_error_message = 'AI reply JSON is missing description (string) or refused (boolean).';
+    } else {
+      description = parsed.description.trim();
+      refused = parsed.refused;
+      refusal_reason = typeof parsed.refusal_reason === 'string' ? parsed.refusal_reason : '';
+      if (refused) { parse_error = true; parse_error_message = 'AI refused to write a description: ' + (refusal_reason || 'not enough information'); }
+      else if (!description) { parse_error = true; parse_error_message = 'AI returned an empty description.'; }
+    }
+  }
+  const scenario = extractScenario(product.tags);
+  let retry = false;
+  let scenario_check = { present: !!scenario, passed: true, keywords: [] };
+  if (!parse_error && scenario) {
+    const keys = scenarioKeywords(scenario);
+    scenario_check.keywords = keys.slice(0, 20);
+    if (!descriptionHasScenarioKeyword(description, scenario)) {
+      scenario_check.passed = false;
+      if (attempt < 1) {
+        retry = true;
+        parse_error_message = 'Description is missing the use-scenario keywords (' + keys.slice(0, 5).join(', ') + '); retrying the AI generation once.';
+      } else {
+        parse_error = true;
+        parse_error_message = 'Description is missing the use-scenario keywords (' + keys.slice(0, 5).join(', ') + ') after one retry; falling back to the template.';
+      }
+    }
+  }
+  return {
+    product_id: product.id,
+    product_title: product.title,
+    description,
+    refused,
+    refusal_reason,
+    word_count: wordCount(description),
+    parse_error,
+    parse_error_message,
+    scenario,
+    scenario_check,
+    retry,
+  };
+}
+
+// The wizard substituted one of five word-bank keys for __CATEGORY__.
+// The embedded setup form takes free text ("e.g. Menswear"), so map it
+// onto the same five keys; anything unrecognized falls back to generic,
+// exactly like the template's WORDS[CATEGORY] || WORDS.generic rule.
+function templateCategoryKey(setupCategory) {
+  const c = String(setupCategory ?? '').trim().toLowerCase();
+  if (['apparel', 'beauty', 'home', 'electronics', 'generic'].includes(c)) return c;
+  if (/apparel|clothing|menswear|womenswear|fashion|\bwear\b/.test(c)) return 'apparel';
+  if (/beauty|cosmetic|skincare|makeup/.test(c)) return 'beauty';
+  if (/home|household|furniture|kitchen|garden|living/.test(c)) return 'home';
+  if (/electronic|gadget|device|\btech\b/.test(c)) return 'electronics';
+  return 'generic';
+}
+
+// "Build Description From Template" node, ported verbatim (the node's
+// $('Product Event') input is `product`, its $input fallback source is
+// `fallbackInput`, and __CATEGORY__ is `categoryKey`).
+function buildDescriptionFromTemplate(product, categoryKey, fallbackInput) {
+  function pick(key, n) {
+    let h = 0;
+    const s = String(key == null ? '' : key);
+    for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+    return h % n;
+  }
+  function fallbackReason() {
+    const input = fallbackInput || {};
+    if (input && input.error) {
+      return 'AI call failed: ' + (input.error.message || input.error.code || 'unknown error');
+    }
+    if (input && input.parse_error) {
+      return 'AI reply failed validation: ' + (input.parse_error_message || 'unknown parse error');
+    }
+    return 'no AI key configured (template mode)';
+  }
+  const WORDS = {
+    apparel: { adj: ['soft', 'breathable', 'versatile'], scene: ['everyday wear', 'the commute'] },
+    beauty: { adj: ['hydrating', 'gentle', 'lightweight'], scene: ['your morning routine', 'sensitive skin'] },
+    home: { adj: ['durable', 'space-saving', 'easy to clean'], scene: ['small spaces', 'everyday living'] },
+    electronics: { adj: ['long-lasting', 'portable', 'fast-charging'], scene: ['work and travel', 'everyday use'] },
+    generic: { adj: ['reliable', 'easy to use', 'well made'], scene: ['everyday use', 'home or on the go'] },
+  };
+  const bank = WORDS[categoryKey] || WORDS.generic;
+  const generic = WORDS.generic;
+
+  const title = String(product.title || '').trim();
+  const type = String(product.product_type || '').trim();
+  const vendor = String(product.vendor || '').trim();
+  const tags = tagList(product.tags);
+  const material = String(product.material || '').trim();
+  const typeWord = type || 'product';
+  const key = String(product.id || title);
+
+  const sellingPoints = tags
+    .filter((t) => t.startsWith('sp:'))
+    .map((t) => t.slice(3).trim())
+    .filter(Boolean)
+    .slice(0, 3);
+  function spSentence(s) {
+    const c = s.charAt(0).toUpperCase() + s.slice(1);
+    return /[.!?]$/.test(c) ? c : c + '.';
+  }
+
+  const scenario = tags
+    .filter((t) => t.startsWith('sc:'))
+    .map((t) => t.slice(3).trim())
+    .filter(Boolean)[0] || '';
+  function scenarioSentence(s) {
+    const t = String(s || '').trim();
+    if (!t) return '';
+    return /[.!?。！？]$/.test(t) ? t : t + '.';
+  }
+
+  let refused = false;
+  let refusal_reason = '';
+  if (!title) {
+    refused = true;
+    refusal_reason = 'no product title to write from';
+  } else if (!material && tags.length === 0) {
+    refused = true;
+    refusal_reason = 'no selling points or material facts to write from';
+  }
+
+  const openings = [
+    'Meet the ' + title + ' — a ' + generic.adj[0] + ' ' + typeWord + ' made for everyday use.',
+    'The ' + title + ' is a ' + generic.adj[1] + ' ' + typeWord + (vendor ? ' from ' + vendor : '') + '.',
+    'Introducing the ' + title + ': a ' + generic.adj[2] + ' ' + typeWord + ' that does the basics well.',
+    'For ' + bank.scene[0] + ', the ' + title + ' is the ' + bank.adj[0] + ' ' + typeWord + ' to reach for.',
+    'The ' + title + ' is a ' + bank.adj[1] + ' ' + typeWord + ' you will reach for ' + bank.scene[1] + '.',
+    'A ' + bank.adj[2] + ' ' + title + ' for ' + bank.scene[0] + '.',
+  ];
+  const closings = [
+    'A simple, reliable addition to your everyday rotation.',
+    'Ready to wear, easy to look after.',
+    'Made for ' + bank.scene[0] + '.',
+    'Your go-to for ' + bank.scene[1] + '.',
+  ];
+  let description = '';
+  if (!refused) {
+    const parts = [];
+    parts.push(openings[pick(key + ':open', 6)]);
+    for (const sp of sellingPoints) parts.push(spSentence(sp));
+    if (scenario) parts.push(scenarioSentence(scenario));
+    if (material) parts.push('Made from ' + material + '.');
+    parts.push(closings[pick(key + ':close', 4)]);
+    description = '<p>' + parts.join(' ') + '</p>';
+  }
+  const wc = wordCount(description);
+  let parse_error = false;
+  let parse_error_message = '';
+  if (refused) {
+    parse_error = true;
+    parse_error_message = 'Template refused to write a description: ' + refusal_reason;
+    description = '';
+  } else if (!description) {
+    parse_error = true;
+    parse_error_message = 'Template produced an empty description.';
+  } else if (wc > 80) {
+    parse_error = true;
+    parse_error_message = 'Template description is ' + wc + ' words, over the 80-word limit.';
+    description = '';
+  }
+  return {
+    product_id: product.id,
+    product_title: title,
+    description,
+    refused,
+    refusal_reason,
+    word_count: wc,
+    parse_error,
+    parse_error_message,
+    fallback_used: true,
+    fallback_reason: fallbackReason(),
+  };
+}
+
+// "Build Detail HTML" node, ported (sanitizer + plain-text wrap +
+// 20 KB cap). The node's image gallery is empty in this port — see the
+// section header for why — and with no images the node's own output is
+// the sanitized description, unchanged.
+function escTextNode(s) {
+  return String(s === null || s === undefined ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+function escAttrNode(s) {
+  return escTextNode(s).replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+function htmlAttr(attrs, name) {
+  const re = new RegExp(name + '\\s*=\\s*("([^"]*)"|\'([^\']*)\'|([^\\s>]+))', 'i');
+  const m = String(attrs || '').match(re);
+  if (!m) return '';
+  if (m[2] !== undefined) return m[2];
+  if (m[3] !== undefined) return m[3];
+  return m[4] || '';
+}
+function sanitizeDescriptionHtml(html) {
+  const ALLOWED = ['h2', 'p', 'ul', 'li', 'img', 'a'];
+  let s = String(html || '')
+    .replace(/<\s*script[\s\S]*?<\s*\/\s*script\s*>/gi, '')
+    .replace(/<\s*style[\s\S]*?<\s*\/\s*style\s*>/gi, '')
+    .replace(/<!--[\s\S]*?-->/g, '');
+  const out = [];
+  const stack = [];
+  const re = /<\s*(\/?)\s*([a-zA-Z][a-zA-Z0-9]*)((?:[^>"']|"[^"]*"|'[^']*')*)>/g;
+  let last = 0;
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    out.push(escTextNode(s.slice(last, m.index)));
+    last = re.lastIndex;
+    const closing = m[1] === '/';
+    const tag = m[2].toLowerCase();
+    const attrs = m[3] || '';
+    if (ALLOWED.indexOf(tag) === -1) continue;
+    if (closing) {
+      if (stack.length && stack[stack.length - 1] === tag) { stack.pop(); out.push('</' + tag + '>'); }
+      continue;
+    }
+    if (tag === 'img') {
+      const src = htmlAttr(attrs, 'src');
+      if (!src) continue;
+      out.push('<img src="' + escAttrNode(src) + '" alt="' + escAttrNode(htmlAttr(attrs, 'alt')) + '" />');
+      continue;
+    }
+    if (tag === 'a') {
+      const href = htmlAttr(attrs, 'href');
+      if (!href) continue;
+      out.push('<a href="' + escAttrNode(href) + '">');
+      stack.push('a');
+      continue;
+    }
+    out.push('<' + tag + '>');
+    stack.push(tag);
+  }
+  out.push(escTextNode(s.slice(last)));
+  while (stack.length) out.push('</' + stack.pop() + '>');
+  return out.join('');
+}
+function plainTextOf(html) {
+  return String(html || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+}
+function wrapPlainText(text) {
+  return String(text || '').split(/\n{2,}/).map((c) => c.trim()).filter(Boolean)
+    .map((c) => '<p>' + escTextNode(c) + '</p>').join('\n');
+}
+function utf8Len(str) {
+  let n = 0;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    if (c < 0x80) n += 1;
+    else if (c < 0x800) n += 2;
+    else if (c >= 0xd800 && c <= 0xdbff) { n += 4; i++; }
+    else n += 3;
+  }
+  return n;
+}
+function buildFinalHtml(description) {
+  const MAX_BYTES = 20 * 1024;
+  const textOnly = plainTextOf(description);
+  let body = sanitizeDescriptionHtml(description);
+  if (!/<(h2|p|ul|li|img|a)[\s>]/i.test(body)) body = wrapPlainText(textOnly);
+  let html = body;
+  let truncated = false;
+  if (utf8Len(html) > MAX_BYTES) {
+    let cut = textOnly;
+    while (cut.length > 0 && utf8Len('<p>' + escTextNode(cut) + '</p>') > MAX_BYTES) {
+      cut = cut.slice(0, Math.floor(cut.length * 0.9));
+      const sp = cut.lastIndexOf(' ');
+      if (sp > 0) cut = cut.slice(0, sp);
+    }
+    html = '<p>' + escTextNode(cut) + '</p>';
+    truncated = true;
+  }
+  return { final_html: html, truncated };
+}
+
+// "Verify Read-Back" node, ported (match rule from the node's header:
+// exact after whitespace normalisation -> exact_normalized; same
+// visible text + same image count + every image URL present ->
+// content_match; otherwise mismatch).
+function verifyReadBack(expected, actual) {
+  const norm = (s) => String(s || '').replace(/\r\n/g, '\n').replace(/\s+/g, ' ').trim();
+  const stripTags = (s) => String(s || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+  const imgSrcs = (s) => {
+    const re = /<img[^>]*>/gi;
+    const out = [];
+    let m;
+    while ((m = re.exec(String(s || ''))) !== null) {
+      const src = m[0].match(/src\s*=\s*"([^"]*)"/i) || m[0].match(/src\s*=\s*'([^']*)'/i);
+      if (src) out.push(src[1]);
+    }
+    return out;
+  };
+  const expectedSrcs = imgSrcs(expected);
+  const actualSrcs = imgSrcs(actual);
+  const missing = expectedSrcs.filter((u) => actualSrcs.indexOf(u) === -1);
+  const exact = norm(expected) === norm(actual);
+  const textEqual = stripTags(expected) === stripTags(actual);
+  const imgCountEqual = expectedSrcs.length === actualSrcs.length;
+  const allUrlsPresent = missing.length === 0;
+  let match_type = 'mismatch';
+  if (exact) match_type = 'exact_normalized';
+  else if (textEqual && imgCountEqual && allUrlsPresent) match_type = 'content_match';
+  return {
+    match_type,
+    ok: match_type !== 'mismatch',
+    expected_length: String(expected || '').length,
+    actual_length: String(actual || '').length,
+    expected_image_count: expectedSrcs.length,
+    actual_image_count: actualSrcs.length,
+    missing_image_urls: missing,
+  };
+}
+
+// Automation A executor: products/create payload in, description
+// written back to the product. Mirrors workflow A's branch structure:
+// skip when a description exists -> AI provider path (one scenario
+// retry) -> template fallback (with the Alert AI Failed email) ->
+// Parsed OK? / Template OK? gates -> update -> read-back verify.
+async function executeAutoProductDescription(env, shop, product) {
+  const state = await loadAppState(env.OAUTH_STORE, shop);
+  const setup = state.setup;
+  const notifyEmail = setup.notifyEmail || '';
+  const productId = String(product.id ?? '').split('/').pop();
+  if (!productId) return { executed: false, reason: 'no-product-id' };
+  if (String(product.body_html ?? '').trim() !== '') {
+    return { executed: false, reason: 'description-not-empty' };
+  }
+  const provider = setup.aiProvider;
+  let parsed = null;
+  let aiError = null;
+  let aiParsed = null;
+  if (provider === 'claude' || provider === 'gemini') {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let resp;
+      try {
+        resp = provider === 'claude'
+          ? await callClaudeDescription(env, product)
+          : await callGeminiDescription(env, product);
+      } catch (e) {
+        aiError = e;
+        aiParsed = null;
+        break;
+      }
+      aiParsed = parseDescriptionResponse(resp, product, attempt);
+      if (!aiParsed.retry) break;
+    }
+    if (aiParsed && !aiParsed.parse_error && aiParsed.description && aiParsed.word_count <= 80) {
+      parsed = aiParsed;
+    }
+  }
+  let description;
+  let via;
+  if (parsed) {
+    description = parsed.description;
+    via = provider;
+  } else {
+    const fallbackInput = aiError ? { error: { message: aiError.message } } : (aiParsed ?? {});
+    const tpl = buildDescriptionFromTemplate(product, templateCategoryKey(setup.category), fallbackInput);
+    if (provider === 'claude' || provider === 'gemini') {
+      const errText = aiError
+        ? aiError.message
+        : (aiParsed && aiParsed.parse_error_message) || 'No AI key configured (template mode).';
+      await sendMail(env, {
+        to: notifyEmail,
+        subject: 'Workflow A — AI description failed, template used instead.',
+        text:
+          'Workflow A — the AI description failed, so the description was written from the template instead. Please check the product before publishing.\n' +
+          `Error: ${errText}\n` +
+          `Product: ${product.title ?? ''} (ID ${product.id ?? ''}).\n` +
+          'If the template also refused, nothing was written to Shopify.',
+      });
+    }
+    if (tpl.parse_error || !tpl.description) {
+      return { executed: false, reason: 'template-refused', detail: tpl.parse_error_message || '' };
+    }
+    description = tpl.description;
+    via = 'template';
+  }
+  const { final_html } = buildFinalHtml(description);
+  const putRes = await shopifyAdminFetch(env, shop, `/admin/api/${ADMIN_API_VERSION}/products/${productId}.json`, {
+    method: 'PUT',
+    body: JSON.stringify({ product: { id: Number(productId) || productId, body_html: final_html } }),
+  });
+  let putJson = null;
+  if (putRes) {
+    try { putJson = await putRes.json(); } catch { putJson = null; }
+  }
+  if (!putRes || !putRes.ok || !putJson || !putJson.product || !putJson.product.id) {
+    const errMsg = !putRes ? 'no access token available for this shop' : `Shopify product update returned ${putRes.status}`;
+    await sendMail(env, {
+      to: notifyEmail,
+      subject: 'Workflow A — Shopify Update Description failed.',
+      text:
+        'Workflow A — Shopify Update Description failed.\n' +
+        `Error: ${errMsg}\n` +
+        `Product: ${product.title ?? ''} (ID ${product.id ?? ''}).\n` +
+        'Nothing was written to Shopify.',
+    });
+    return { executed: false, reason: 'shopify-update-failed', detail: errMsg };
+  }
+  let readBack = null;
+  const getRes = await shopifyAdminFetch(env, shop, `/admin/api/${ADMIN_API_VERSION}/products/${productId}.json`, { method: 'GET' });
+  if (getRes && getRes.ok) {
+    const got = await getRes.json().catch(() => null);
+    readBack = verifyReadBack(final_html, (got && got.product && got.product.body_html) ?? '');
+    if (!readBack.ok) {
+      await sendMail(env, {
+        to: notifyEmail,
+        subject: 'Workflow A — Read-back verification failed.',
+        text:
+          'Workflow A — READ-BACK VERIFICATION FAILED.\n' +
+          `Product: ${product.title ?? ''} (ID ${product.id ?? ''}).\n` +
+          'The description WAS written to Shopify, but what is stored does not match what we sent.\n' +
+          `Match type: ${readBack.match_type}\n` +
+          `Expected length: ${readBack.expected_length} | Stored length: ${readBack.actual_length}\n` +
+          `Images expected: ${readBack.expected_image_count} | Images stored: ${readBack.actual_image_count}\n` +
+          `Missing image URLs: ${JSON.stringify(readBack.missing_image_urls)}\n` +
+          'Image status: none\n' +
+          'This needs a human check - open the product and compare.',
+      });
+    }
+  }
+  return { executed: true, via, readBack: readBack ? readBack.match_type : 'unverified' };
+}
+
+// ---------------------------------------------------------------------
+// Workflow J — New Order Alert (ported logic)
+// ---------------------------------------------------------------------
+
+// Verbatim from workflow J's "Shopify Get Customer Orders" node.
+const ORDERS_BY_EMAIL_QUERY =
+  'query OrdersByEmail($q: String!) { orders(first: 100, query: $q) { edges { node { id name totalPriceSet { shopMoney { amount } } } } } }';
+
+// "Compute LTV And Risk" node, ported verbatim (`webhook` is the
+// orders/create payload, `history` the GraphQL response JSON).
+function computeOrderAlert(webhook, history) {
+  const edges = (history && history.data && history.data.orders && history.data.orders.edges) || [];
+  let ltv = 0;
+  for (const e of edges) { ltv += parseFloat((e.node && e.node.totalPriceSet && e.node.totalPriceSet.shopMoney && e.node.totalPriceSet.shopMoney.amount) || 0); }
+  const order_count = edges.length;
+  const total = parseFloat(webhook.total_price || 0);
+  const billing_country = (webhook.billing_address && webhook.billing_address.country_code) || '';
+  const shipping_country = (webhook.shipping_address && webhook.shipping_address.country_code) || '';
+  let risk_flag = 'ok';
+  let risk_reason = '';
+  if (billing_country && shipping_country && billing_country !== shipping_country) {
+    risk_flag = 'review';
+    risk_reason = 'Billing and shipping countries differ (' + billing_country + ' vs ' + shipping_country + ').';
+  } else if (order_count === 0 && total > 200) {
+    risk_flag = 'review';
+    risk_reason = 'First order over $200.';
+  } else if (total > 500) {
+    risk_flag = 'review';
+    risk_reason = 'High-value order over $500.';
+  }
+  const items = (webhook.line_items || []).map((li) => (li.title || '') + ' x' + (li.quantity || 1)).join('; ');
+  return {
+    order_number: webhook.name || '',
+    order_total: total,
+    currency: webhook.currency || 'USD',
+    customer_email: webhook.email || '',
+    customer_name: (webhook.customer && webhook.customer.first_name) || '',
+    items,
+    customer_ltv: Math.round(ltv * 100) / 100,
+    order_count,
+    billing_country,
+    shipping_country,
+    risk_flag,
+    risk_reason,
+  };
+}
+
+// Automation J executor: orders/create payload in, alert email out.
+// Subject/body are workflow J's two Gmail nodes verbatim (normal and
+// REVIEW variants); the recipient is the shop's setup notification
+// email (the wizard's PASTE-YOUR-EMAIL-HERE slot).
+async function executeNewOrderAlert(env, shop, order) {
+  const state = await loadAppState(env.OAUTH_STORE, shop);
+  const to = state.setup.notifyEmail || '';
+  if (!to) return { executed: false, reason: 'no-notify-email' };
+  const email = order.email || '';
+  let history = { data: { orders: { edges: [] } } };
+  if (email) {
+    const res = await shopifyAdminFetch(env, shop, `/admin/api/${ADMIN_API_VERSION}/graphql.json`, {
+      method: 'POST',
+      body: JSON.stringify({ query: ORDERS_BY_EMAIL_QUERY, variables: { q: 'email:' + email } }),
+    });
+    if (res && res.ok) {
+      const got = await res.json().catch(() => null);
+      if (got) history = got;
+    } else {
+      console.log(`order alert history lookup failed shop=${shop} status=${res ? res.status : 'no-token'}`);
+    }
+  }
+  const a = computeOrderAlert(order, history);
+  const high = a.risk_flag === 'review';
+  const subject = high ? 'REVIEW — new order alert' : 'New order alert';
+  const text = high
+    ? `REVIEW — new order ${a.order_number} — $${a.order_total} ${a.currency}\nCustomer: ${a.customer_email} (LTV $${a.customer_ltv}, order #${a.order_count})\nItems: ${a.items}\nRisk flag: REVIEW — ${a.risk_reason} This is an alert only; the order is NOT held or cancelled.`
+    : `New order ${a.order_number} — $${a.order_total} ${a.currency}\nCustomer: ${a.customer_email} (LTV $${a.customer_ltv}, order #${a.order_count})\nItems: ${a.items}\nRisk: ok — no review flag.`;
+  const sent = await sendMail(env, { to, subject, text });
+  return { executed: sent.ok, reason: sent.ok ? undefined : sent.reason, transport: sent.transport, risk: a.risk_flag };
+}
+
+// Execution webhook entry: products/create -> A, orders/create -> J.
+// After a valid HMAC the endpoint always answers 200 (Shopify retries
+// non-2xx deliveries; a failed automation must not turn into a retry
+// storm) and the outcome is reported in the body + function log.
+async function handleExecutionWebhook(request, env, topic) {
+  const raw = await request.text();
+  const hmac = request.headers.get('X-Shopify-Hmac-Sha256') ?? '';
+  const matched = await validateWebhookHmacAny(raw, hmac, env);
+  if (matched === 'none') return json({ ok: false, code: 'BAD_HMAC' }, 401);
+  let payload;
+  try {
+    payload = JSON.parse(raw);
+  } catch {
+    return json({ ok: false, code: 'BAD_JSON' }, 400);
+  }
+  const shop = normalizeShop(request.headers.get('X-Shopify-Shop-Domain'));
+  if (!shop) return json({ ok: false, code: 'BAD_SHOP' }, 400);
+  const state = await loadAppState(env.OAUTH_STORE, shop);
+  const entityId = String(payload.id ?? '');
+
+  if (topic === 'products/create') {
+    // Stage 2: products/create feeds two automations — A (product
+    // description, the stage-1 behaviour, kept as the flat response
+    // shape) and I (new product promo, reported under `also.I` when
+    // it is switched on). Each has its own switch and dedup key.
+    const runOne = async (id) => {
+      if (!automationEnabled(state, id)) return { executed: false, reason: 'automation-off' };
+      const dedupKey = `exec:${shop}:${topic}:${entityId}:${id}`;
+      if (entityId && (await env.OAUTH_STORE.get(dedupKey))) return { executed: false, reason: 'duplicate' };
+      try {
+        const result = id === 'A'
+          ? await executeAutoProductDescription(env, shop, payload)
+          : await executeProductPromo(env, shop, payload, state);
+        if (entityId && result.executed) {
+          await env.OAUTH_STORE.put(dedupKey, '1', { expirationTtl: 3600 });
+        }
+        return result;
+      } catch (e) {
+        console.log(`exec webhook topic=${topic} shop=${shop} wf=${id} error=${String(e?.message ?? e).slice(0, 200)}`);
+        return { executed: false, reason: 'execution-error' };
+      }
+    };
+    const aResult = await runOne('A');
+    const iOn = automationEnabled(state, 'I');
+    const out = { ok: true, ...aResult };
+    if (iOn) out.also = { I: await runOne('I') };
+    console.log(`exec webhook topic=${topic} shop=${shop} A=${JSON.stringify(aResult).slice(0, 120)} I=${iOn ? 'on' : 'off'}`);
+    return json(out);
+  }
+
+  if (topic === 'checkouts/create') {
+    // Stage 2: workflow E enrols the checkout into the delayed
+    // recovery queue; the sends themselves happen from /internal/tick.
+    if (!automationEnabled(state, 'E')) {
+      return json({ ok: true, executed: false, reason: 'automation-off' });
+    }
+    const dedupKey = `exec:${shop}:${topic}:${entityId}:E`;
+    if (entityId && (await env.OAUTH_STORE.get(dedupKey))) {
+      return json({ ok: true, executed: false, reason: 'duplicate' });
+    }
+    try {
+      const enq = await enqueueCheckoutJob(env, shop, payload);
+      if (!enq.executed) return json({ ok: true, executed: false, reason: enq.reason });
+      if (entityId) await env.OAUTH_STORE.put(dedupKey, '1', { expirationTtl: 3600 });
+      return json({ ok: true, executed: true, queued: true });
+    } catch (e) {
+      console.log(`exec webhook topic=${topic} shop=${shop} error=${String(e?.message ?? e).slice(0, 200)}`);
+      return json({ ok: true, executed: false, reason: 'execution-error' });
+    }
+  }
+
+  // orders/create -> workflow J (stage-1 behaviour, unchanged).
+  if (!automationEnabled(state, 'J')) {
+    console.log(`exec webhook topic=${topic} shop=${shop} skipped=automation-off`);
+    return json({ ok: true, executed: false, reason: 'automation-off' });
+  }
+  const dedupKey = `exec:${shop}:${topic}:${entityId}`;
+  if (entityId && (await env.OAUTH_STORE.get(dedupKey))) {
+    console.log(`exec webhook topic=${topic} shop=${shop} skipped=duplicate id=${entityId}`);
+    return json({ ok: true, executed: false, reason: 'duplicate' });
+  }
+  try {
+    const result = await executeNewOrderAlert(env, shop, payload);
+    if (entityId && result.executed) {
+      await env.OAUTH_STORE.put(dedupKey, '1', { expirationTtl: 3600 });
+    }
+    console.log(`exec webhook topic=${topic} shop=${shop} result=${JSON.stringify(result).slice(0, 200)}`);
+    return json({ ok: true, ...result });
+  } catch (e) {
+    console.log(`exec webhook topic=${topic} shop=${shop} error=${String(e?.message ?? e).slice(0, 200)}`);
+    return json({ ok: true, executed: false, reason: 'execution-error' });
+  }
+}
+
+// ===========================================================================
+// Cloud execution engine — stage 2 (added 2026-12-23, app-review 2.1.1).
+//
+// Stage 1 wired A (products/create) and J (orders/create). This section
+// wires every remaining catalog automation into the same backend:
+//
+//   B  POST /api/app/listing-ingest   (session-token auth; the workflow's
+//      own trigger is an n8n webhook whose only caller is the desktop
+//      wizard — the cloud equivalent is this authenticated ingest
+//      endpoint; the payload contract and the success/failure response
+//      bodies are the workflow's own)
+//   C  POST /webhooks/inbound-email  (HMAC-signed; see the note at the
+//   D  POST /webhooks/inbound-email   handler — the workflows' real
+//      trigger is a Gmail poll of the MERCHANT's mailbox, which this
+//      app has no channel to; the execution logic is fully ported and
+//      reachable through the signed endpoint)
+//   E  POST /webhooks/checkouts-create -> KV delayed job, advanced by
+//      the scheduler tick (30-minute wait, day-2 follow-up)
+//   I  products/create (same webhook as A; separate switch + dedup)
+//   0/F/G/H/K/L  POST /internal/tick  (secret-gated scheduler entry an
+//      external timer calls every minute/hour; per-shop due checks run
+//      against appstate schedules + KV last-run records)
+//
+// All generation / drafting / alert logic is ported from the workflow
+// JSONs in ~/workspace/ai-course-shopify/workflows/ — prompts, parse
+// validation, template fallbacks and alert texts are the workflows' own.
+// Deliberate cloud adaptations, each flagged again in the stage-2
+// report:
+//   * Google Sheets run-logs are omitted (merchant infrastructure the
+//     cloud model does not have — same call as stage 1), EXCEPT the
+//     rows other nodes READ back: F's Review Requests log (drives the
+//     reminder leg) and the I/K sent-today counts (drive the outreach
+//     cap) are kept as KV "sent logs" (sentlog:{shop}:{wf}).
+//   * "Gmail Create Draft" (C/D) cannot write into a mailbox the app
+//     has no access to: the finished draft is delivered to the shop's
+//     notification address via sendMail() for the owner to send.
+//   * I/K discount QR codes: sendMail() is text-only, so the promo
+//     email always uses the workflow's own No-QR body text (identical
+//     wording; the QR PNG attachment is the only difference).
+//   * Alert nodes that exist in a workflow JSON but have NO incoming
+//     connection there (they can never fire in n8n either) are NOT
+//     sent: "Alert AI Failed" is dead in D, E, F, G, H, I and K. It is
+//     wired — and therefore sent — only in A, C (QA stage only) and L.
+//   * Buyer settings the wizard substitutes into the JSONs (supplier
+//     email/name, store name, offer text, review form URL, featured
+//     product, discount code/percent/days, low-stock threshold, F's
+//     review day counts, C's policy texts) are read from appstate
+//     setup.* when present and otherwise fall back to the wizard's own
+//     defaults / the JSONs' factory placeholder values. The embedded
+//     UI has no fields for them yet — they are configuration seams,
+//     listed as gaps in the stage-2 report.
+// ===========================================================================
+
+// ---------------------------------------------------------------------
+// KV helpers: sent logs + scheduler state
+// ---------------------------------------------------------------------
+
+async function readSentLog(env, shop, wf) {
+  const raw = await env.OAUTH_STORE.get(`sentlog:${shop}:${wf}`);
+  if (!raw) return [];
+  try {
+    const rows = JSON.parse(raw);
+    return Array.isArray(rows) ? rows : [];
+  } catch {
+    return [];
+  }
+}
+
+async function appendSentLog(env, shop, wf, entry) {
+  const rows = await readSentLog(env, shop, wf);
+  rows.push(entry);
+  await env.OAUTH_STORE.put(`sentlog:${shop}:${wf}`, JSON.stringify(rows.slice(-500)));
+}
+
+async function readTickState(env, shop) {
+  const raw = await env.OAUTH_STORE.get(`tickstate:${shop}`);
+  if (!raw) return { runs: {} };
+  try {
+    const s = JSON.parse(raw);
+    return s && typeof s === 'object' && s.runs ? s : { runs: {} };
+  } catch {
+    return { runs: {} };
+  }
+}
+
+async function markTickRun(env, shop, key, ts) {
+  const s = await readTickState(env, shop);
+  s.runs[key] = ts;
+  await env.OAUTH_STORE.put(`tickstate:${shop}`, JSON.stringify(s));
+}
+
+async function listInstalledShops(env) {
+  const raw = await env.OAUTH_STORE.get('shops:index');
+  if (!raw) return [];
+  try {
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.filter((s) => typeof s === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+// ---------------------------------------------------------------------
+// Shopify Admin helpers (GraphQL + REST) on the shop's install token
+// ---------------------------------------------------------------------
+
+async function shopifyGraphQL(env, shop, query, variables) {
+  const res = await shopifyAdminFetch(env, shop, `/admin/api/${ADMIN_API_VERSION}/graphql.json`, {
+    method: 'POST',
+    body: JSON.stringify(variables ? { query, variables } : { query }),
+  });
+  if (!res) return null;
+  const got = await res.json().catch(() => null);
+  return got;
+}
+
+async function shopifyRest(env, shop, path, init = {}) {
+  const res = await shopifyAdminFetch(env, shop, path, init);
+  if (!res) return { status: 0, json: null };
+  return { status: res.status, json: await res.json().catch(() => null) };
+}
+
+// ---------------------------------------------------------------------
+// AI transport: raw provider calls in the workflows' own request shapes.
+// A failed HTTP call becomes an { error: { message } } item at the
+// caller, exactly like the n8n HTTP nodes' continue-on-fail output, so
+// the workflows' "AI Response OK?" checks and fallbackReason() texts
+// behave the same.
+// ---------------------------------------------------------------------
+
+async function callClaudeRaw(env, { model, system, user, schema, maxTokens }) {
+  const key = env.ANTHROPIC_API_KEY;
+  if (!key) throw new Error('No AI key configured (template mode).');
+  const body = {
+    model: model || env.HANDSOFF_CLAUDE_MODEL || 'claude-opus-5-5',
+    max_tokens: maxTokens || 1024,
+    system,
+    messages: [{ role: 'user', content: user }],
+  };
+  if (schema) body.output_config = { format: { type: 'json_schema', schema } };
+  const res = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-api-key': key, 'anthropic-version': '2023-06-01' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    throw new Error(`Claude API ${res.status}: ${(await res.text().catch(() => '')).slice(0, 200)}`);
+  }
+  return res.json();
+}
+
+async function callGeminiRaw(env, { model, system, user, schema, maxTokens }) {
+  const key = env.GEMINI_API_KEY;
+  if (!key) throw new Error('No AI key configured (template mode).');
+  const m = model || env.HANDSOFF_GEMINI_MODEL || 'gemini-4-carbon';
+  const generationConfig = { responseMimeType: 'application/json', maxOutputTokens: maxTokens || 1024 };
+  if (schema) generationConfig.responseSchema = schema;
+  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+    body: JSON.stringify({
+      contents: [{ role: 'user', parts: [{ text: user }] }],
+      systemInstruction: { parts: [{ text: system }] },
+      generationConfig,
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(`Gemini API ${res.status}: ${(await res.text().catch(() => '')).slice(0, 200)}`);
+  }
+  return res.json();
+}
+
+// The text-extraction + refusal handling repeated verbatim at the top
+// of every workflow Parse node.
+function extractAiText(item) {
+  let raw = '';
+  let refused = false;
+  let refusal_message = '';
+  if (Array.isArray(item.content)) {
+    const textBlock = item.content.find((b) => b && b.type === 'text');
+    raw = (textBlock && textBlock.text) || '';
+    if (item.stop_reason === 'refusal') {
+      refused = true;
+      refusal_message = 'AI refused the request (stop_reason: refusal).';
+    }
+  } else if (Array.isArray(item.candidates)) {
+    const parts = (item.candidates[0] && item.candidates[0].content && item.candidates[0].content.parts) || [];
+    const textPart = parts.find((p) => p && typeof p.text === 'string');
+    raw = (textPart && textPart.text) || '';
+    const finish = item.candidates[0] && item.candidates[0].finishReason;
+    if (finish === 'SAFETY') {
+      refused = true;
+      refusal_message = 'AI refused the request (finishReason: SAFETY).';
+    }
+  } else if (item.promptFeedback && item.promptFeedback.blockReason) {
+    refused = true;
+    refusal_message = 'AI refused the request (blockReason: ' + item.promptFeedback.blockReason + ').';
+  }
+  raw = raw.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
+  return { raw, refused, refusal_message };
+}
+
+function parseAiJson(item) {
+  const { raw, refused, refusal_message } = extractAiText(item);
+  let parsed = null;
+  let parse_error = false;
+  let parse_error_message = '';
+  if (refused) {
+    parse_error = true;
+    parse_error_message = refusal_message;
+  } else {
+    try { parsed = JSON.parse(raw); } catch (e) { parse_error = true; parse_error_message = 'AI reply was not valid JSON: ' + e.message; }
+  }
+  return { parsed, parse_error, parse_error_message };
+}
+
+// The fallbackReason() helper repeated verbatim in every template node.
+function fallbackReasonOf(input) {
+  if (input && input.error) {
+    return 'AI call failed: ' + (input.error.message || input.error.code || 'unknown error');
+  }
+  if (input && input.parse_error) {
+    return 'AI reply failed validation: ' + (input.parse_error_message || 'unknown parse error');
+  }
+  return 'no AI key configured (template mode)';
+}
+
+// The pick() rotation helper repeated verbatim in the template nodes.
+function pickByHash(key, n) {
+  let h = 0;
+  const s = String(key == null ? '' : key);
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return h % n;
+}
+
+// The workflows' AI chain, once: provider off -> template(null); call
+// failed / response not OK -> template(error item); parse failed ->
+// template(parse item); else the parsed item. `parse` returns an item
+// carrying parse_error/parse_error_message; `template` returns the
+// final item.
+async function aiOrTemplate(env, state, spec, parse, template) {
+  const provider = state.setup.aiProvider;
+  if (provider !== 'claude' && provider !== 'gemini') return template(null);
+  let item;
+  try {
+    item = provider === 'claude' ? await callClaudeRaw(env, spec.claude) : await callGeminiRaw(env, spec.gemini);
+  } catch (e) {
+    return template({ error: { message: String(e?.message ?? e) } });
+  }
+  if (!((item.content || item.candidates) && !item.error)) return template(item);
+  const parsed = parse(item);
+  if (parsed.parse_error) return template(parsed);
+  return parsed;
+}
+
+function notifyEmailOf(state) {
+  return state.setup.notifyEmail || '';
+}
+
+async function alertOwner(env, state, subject, text) {
+  const to = notifyEmailOf(state);
+  if (!to) return { ok: false, transport: 'none', reason: 'no-notify-email' };
+  return sendMail(env, { to, subject, text });
+}
+
+// Buyer-setting seams: values the desktop wizard substitutes into the
+// workflow JSONs at install time. Read from appstate setup.* when a
+// future UI (or a direct state write) provides them; otherwise the
+// wizard defaults / factory placeholders below apply.
+function seamStr(state, key, fallback) {
+  const v = state.setup ? state.setup[key] : undefined;
+  return typeof v === 'string' && v.trim() ? v : fallback;
+}
+function seamNum(state, key, fallback) {
+  const v = state.setup ? state.setup[key] : undefined;
+  const n = typeof v === 'number' ? v : (typeof v === 'string' && v.trim() ? Number(v) : NaN);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+// ---------------------------------------------------------------------
+// Scheduler due logic. Schedules are evaluated in UTC (the appstate
+// carries no per-shop timezone; the n8n originals ran on the merchant's
+// own machine clock).
+// ---------------------------------------------------------------------
+
+function scheduleOf(state, id) {
+  const cat = AUTOMATION_CATALOG.find((c) => c.id === id);
+  if (!cat) return '';
+  const ov = state.overrides[id] ?? {};
+  return typeof ov.schedule === 'string' && cat.schedules.includes(ov.schedule) ? ov.schedule : cat.defSchedule;
+}
+
+function utcDayKey(ts) {
+  return new Date(ts).toISOString().slice(0, 10);
+}
+
+function scheduleDue(schedule, lastRun, now) {
+  if (schedule === 'Weekly on Monday' || schedule === 'Weekly on Friday') {
+    const want = schedule === 'Weekly on Monday' ? 1 : 5;
+    if (new Date(now).getUTCDay() !== want) return false;
+    return !lastRun || utcDayKey(lastRun) !== utcDayKey(now);
+  }
+  if (!lastRun) return true;
+  if (schedule === 'Every 12 hours') return now - lastRun >= 12 * 60 * 60 * 1000;
+  if (schedule === 'Daily') return utcDayKey(lastRun) !== utcDayKey(now);
+  return false;
+}
+
+function dailyDue(lastRun, now) {
+  return !lastRun || utcDayKey(lastRun) !== utcDayKey(now);
+}
+
+// ISO week key, matching the $now.year + '-W' + $now.weekNumber the
+// I/K template nodes rotate on (Luxon ISO week, calendar year).
+function isoWeekKey(ts) {
+  const d = new Date(Date.UTC(new Date(ts).getUTCFullYear(), new Date(ts).getUTCMonth(), new Date(ts).getUTCDate()));
+  const dayNum = (d.getUTCDay() + 6) % 7;
+  d.setUTCDate(d.getUTCDate() - dayNum + 3);
+  const firstThursday = new Date(Date.UTC(d.getUTCFullYear(), 0, 4));
+  const fday = (firstThursday.getUTCDay() + 6) % 7;
+  firstThursday.setUTCDate(firstThursday.getUTCDate() - fday + 3);
+  const week = 1 + Math.round((d - firstThursday) / (7 * 24 * 60 * 60 * 1000));
+  return new Date(ts).getUTCFullYear() + '-W' + week;
+}
+
+// ---------------------------------------------------------------------
+// Workflow 0 — Shopify Token Refresher (cloud form)
+//
+// The n8n original exchanges a fresh token via client_credentials and
+// PATCHes it into the merchant's n8n credential. The cloud store IS
+// the credential store: getValidAccessToken() already performs the
+// exchange (refresh_token grant, then Workflow 0's own
+// client_credentials grant) and persists the result into the install
+// record — that persistence is the PATCH step's cloud equivalent, so
+// no second refresh implementation exists. What the tick adds, and
+// what makes the UI switch real, is the PROACTIVE run: every 12 hours
+// the token is force-refreshed even when nothing else needs it, and a
+// failed exchange sends workflow 0's own alert. When 0 is off, no
+// proactive refresh and no alert happen (the lazy refresh inside
+// getValidAccessToken() remains — it is request infrastructure, not
+// workflow 0). The PATCH-failure alert has no cloud counterpart: the
+// write that would fail is the same KV put that persists the token,
+// and its failure surfaces as a tick error in the function log.
+// ---------------------------------------------------------------------
+
+async function executeTokenRefresher(env, shop, state) {
+  const key = await encKeyB64(env);
+  const before = await loadInstallRecord(env.OAUTH_STORE, key, shop);
+  if (!before) return { executed: false, reason: 'no-install-record' };
+  await getValidAccessToken(env, shop, true);
+  const after = await loadInstallRecord(env.OAUTH_STORE, key, shop);
+  const refreshed = !!after && (after.accessToken !== before.accessToken || after.tokenExpiresAt !== before.tokenExpiresAt);
+  if (refreshed) return { executed: true, refreshed: true };
+  await alertOwner(
+    env,
+    state,
+    'ALERT: Shopify token refresh failed (exchange)',
+    `Shopify token refresh failed at the exchange step (${new Date().toISOString()}). The access token was NOT renewed. Check the "Shopify Client Credentials" credential (API key + secret) and re-run Workflow 0 manually. If this is the second failure in a row, the token is expired and the course workflows will start failing.`,
+  );
+  return { executed: false, reason: 'exchange-failed', alerted: true };
+}
+
+// ---------------------------------------------------------------------
+// Workflow G — Inventory Alert + Supplier Email
+// ---------------------------------------------------------------------
+
+const INVENTORY_LEVELS_QUERY = 'query InventoryLevels { products(first: 50) { edges { node { id title vendor variants(first: 20) { edges { node { id sku title inventoryQuantity } } } } } } }';
+
+const SUPPLIER_SYSTEM_PROMPT = `PROMPT v1.0 — Supplier Restock Email
+
+You write a restock email to a clothing supplier for a Shopify menswear store. Plain English, no hype, no emojis. Use ONLY the facts given — SKU, product title, stock on hand, and the low-stock line. List every low-stock SKU with its numbers. Never invent a quantity to order: ask the supplier to confirm the restock quantity and lead time. Keep it under 150 words.
+
+Return ONLY a JSON object with exactly these keys: {"email_subject": string, "email_body": string, "low_stock_count": integer}. low_stock_count must equal the number of low-stock SKUs you were given.`;
+
+const SUPPLIER_SCHEMA_CLAUDE = {
+  type: 'object',
+  properties: { email_subject: { type: 'string' }, email_body: { type: 'string' }, low_stock_count: { type: 'integer' } },
+  required: ['email_subject', 'email_body', 'low_stock_count'],
+  additionalProperties: false,
+};
+const SUPPLIER_SCHEMA_GEMINI = {
+  type: 'OBJECT',
+  properties: { email_subject: { type: 'STRING' }, email_body: { type: 'STRING' }, low_stock_count: { type: 'INTEGER' } },
+  required: ['email_subject', 'email_body', 'low_stock_count'],
+};
+
+// Compute Low Stock, verbatim logic. The wizard substitutes
+// __LOW_STOCK_COUNT__ (buyer setting lowStockCount, default 10); the
+// shipped code itself has no fallback, so the cloud uses the wizard
+// default when the seam is unset.
+function computeLowStock(inv, threshold) {
+  const low_stock = [];
+  for (const e of (inv.data?.products?.edges || [])) {
+    const product = e.node || {};
+    for (const v of (product.variants?.edges || [])) {
+      const variant = v.node || {};
+      const sku = variant.sku || '';
+      if (!sku) continue;
+      const stock = variant.inventoryQuantity ?? 0;
+      if (stock < threshold) {
+        low_stock.push({ sku, product_title: product.title || '', variant_title: variant.title || '', vendor: product.vendor || '', stock_on_hand: stock });
+      }
+    }
+  }
+  return { low_stock, low_stock_count: low_stock.length, low_stock_threshold: threshold, scanned_at: new Date().toISOString() };
+}
+
+function parseSupplierEmail(item, facts) {
+  const { parsed, parse_error, parse_error_message } = parseAiJson(item);
+  let email_subject = '';
+  let email_body = '';
+  let low_stock_count = 0;
+  let err = parse_error;
+  let errMsg = parse_error_message;
+  if (!err) {
+    if (typeof parsed !== 'object' || parsed === null || typeof parsed.email_subject !== 'string' || typeof parsed.email_body !== 'string' || typeof parsed.low_stock_count !== 'number') {
+      err = true;
+      errMsg = 'AI reply JSON is missing email_subject (string), email_body (string) or low_stock_count (number).';
+    } else {
+      email_subject = parsed.email_subject.trim();
+      email_body = parsed.email_body.trim();
+      low_stock_count = parsed.low_stock_count;
+      if (!email_body) { err = true; errMsg = 'AI returned an empty email body.'; }
+      else if (low_stock_count !== facts.low_stock_count) { err = true; errMsg = 'AI low_stock_count (' + low_stock_count + ') does not match the scanned count (' + facts.low_stock_count + ').'; }
+    }
+  }
+  return { supplier_email: facts.supplier_email, email_subject, email_body, low_stock_count, parse_error: err, parse_error_message: errMsg };
+}
+
+// Build Supplier Email From Template, verbatim logic.
+function buildSupplierEmailFromTemplate(input, facts) {
+  const supplierName = facts.supplier_name || 'Supplier';
+  const lowStock = Array.isArray(facts.low_stock) ? facts.low_stock : [];
+  const threshold = facts.low_stock_threshold;
+  const lines = lowStock.map((s) => '- ' + (s.sku || '') + ' | ' + (s.product_title || '') + ' | ' + (s.stock_on_hand ?? 0) + ' on hand (low-stock line: ' + threshold + ' units)').join('\n');
+  const subjects = [
+    'Restock request - ' + lowStock.length + ' SKUs below ' + threshold + ' units',
+    'Low stock: ' + lowStock.length + ' items need restocking',
+    'Restock needed - ' + lowStock.length + ' SKUs at or below ' + threshold + ' units',
+  ];
+  const bodies = [
+    'Hi ' + supplierName + ',\n\nThe following items are running low in our store. Could you please confirm the restock quantity and lead time for each?\n\n' + lines + '\n\nThanks!',
+    'Hi ' + supplierName + ',\n\nWe need to restock the items below. Please let us know the quantity you can supply and the expected delivery date.\n\n' + lines + '\n\nThanks!',
+  ];
+  const firstSku = lowStock.length ? (lowStock[0].sku || '') : '';
+  const email_subject = subjects[pickByHash(firstSku, subjects.length)];
+  const email_body = bodies[pickByHash(firstSku + String(lowStock.length), bodies.length)];
+  return { supplier_email: facts.supplier_email, email_subject, email_body, low_stock_count: lowStock.length, parse_error: false, parse_error_message: '', fallback_used: true, fallback_reason: fallbackReasonOf(input) };
+}
+
+async function executeInventoryAlert(env, shop, state) {
+  const threshold = seamNum(state, 'lowStockCount', 10);
+  const inv = await shopifyGraphQL(env, shop, INVENTORY_LEVELS_QUERY);
+  if (!inv) return { executed: false, reason: 'inventory-lookup-failed' };
+  const computed = computeLowStock(inv, threshold);
+  if (computed.low_stock_count === 0) return { executed: true, lowStock: 0 };
+  // Alert Low Stock (owner) fires before the supplier chain, as wired.
+  await alertOwner(
+    env,
+    state,
+    `Low stock: ${computed.low_stock[0].product_title} (${computed.low_stock_count} SKU(s))`,
+    'Workflow G — Low stock detected.\n' +
+      computed.low_stock.map((s) => '- ' + s.product_title + ' | SKU ' + s.sku + ' | ' + s.stock_on_hand + ' on hand').join('\n') +
+      `\nBelow the low-stock line of ${computed.low_stock_threshold} units. Reorder before these run out.`,
+  );
+  const facts = {
+    supplier_email: seamStr(state, 'supplierEmail', 'PASTE-YOUR-SUPPLIER-EMAIL-HERE'),
+    supplier_name: seamStr(state, 'supplierName', 'Supplier'),
+    low_stock: computed.low_stock,
+    low_stock_count: computed.low_stock_count,
+    low_stock_threshold: computed.low_stock_threshold,
+  };
+  const userText = 'Supplier: ' + facts.supplier_name + '\nLow-stock SKUs (' + facts.low_stock_count + '):\n' + facts.low_stock.map((s) => '- ' + s.sku + ' | ' + s.product_title + ' | ' + s.stock_on_hand + ' on hand (low-stock line: ' + facts.low_stock_threshold + ' units)').join('\n');
+  const draft = await aiOrTemplate(
+    env,
+    state,
+    {
+      claude: { model: 'claude-haiku-5-5', system: SUPPLIER_SYSTEM_PROMPT, user: userText, schema: SUPPLIER_SCHEMA_CLAUDE, maxTokens: 1024 },
+      gemini: { model: env.HANDSOFF_GEMINI_MODEL || 'gemini-4-carbon', system: SUPPLIER_SYSTEM_PROMPT, user: userText, schema: SUPPLIER_SCHEMA_GEMINI, maxTokens: 1024 },
+    },
+    (item) => parseSupplierEmail(item, facts),
+    (input) => buildSupplierEmailFromTemplate(input, facts),
+  );
+  // Workflow G's "Alert AI Failed" node has no incoming connection in
+  // the source JSON (dead node) — no AI-failure alert is sent, as in
+  // the original.
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(facts.supplier_email)) {
+    await alertOwner(env, state, 'Workflow G — Gmail Send Supplier Email failed.', 'Workflow G — Gmail Send Supplier Email failed.\nThe supplier draft was ready but the send returned no message ID.\nCheck the Gmail credential and the supplier address in the Supplier Email node, then re-run.');
+    return { executed: false, reason: 'supplier-not-configured', lowStock: computed.low_stock_count };
+  }
+  const sent = await sendMail(env, { to: facts.supplier_email, subject: draft.email_subject, text: draft.email_body });
+  if (!sent.ok) {
+    await alertOwner(env, state, 'Workflow G — Gmail Send Supplier Email failed.', 'Workflow G — Gmail Send Supplier Email failed.\nThe supplier draft was ready but the send returned no message ID.\nCheck the Gmail credential and the supplier address in the Supplier Email node, then re-run.');
+    return { executed: false, reason: sent.reason || 'send-failed', lowStock: computed.low_stock_count };
+  }
+  return { executed: true, lowStock: computed.low_stock_count, supplierEmailed: true };
+}
+
+// ---------------------------------------------------------------------
+// Workflow H — Weekly Performance Report
+// ---------------------------------------------------------------------
+
+const ORDERS_LAST_WEEK_QUERY = 'query OrdersLastWeek($q: String!) { orders(first: 100, query: $q) { edges { node { id totalPriceSet { shopMoney { amount } } lineItems(first: 50) { edges { node { title quantity } } } } } } }';
+const ORDERS_PREV_WEEK_QUERY = 'query OrdersPrevWeek($q: String!) { orders(first: 100, query: $q) { edges { node { id totalPriceSet { shopMoney { amount } } } } } }';
+
+const PERFORMANCE_SYSTEM_PROMPT = `PROMPT v1.0 — Weekly Performance Analysis
+
+You analyze a week of Shopify sales for a small menswear store. Use ONLY the metrics given — revenue, orders, average order value, week-over-week change, top products. Never invent a cause for a change: if revenue fell, say it fell and name the numbers; do not guess why. Headline is one sentence. Insights are at most 4 short bullets, each tied to a number given. Actions are at most 3 concrete next steps the owner can do this week.
+
+Return ONLY a JSON object with exactly these keys: {"headline": string, "insights": [strings], "actions": [strings], "top_products": [strings]}. top_products must list the products you were given, in the same order.`;
+
+const PERFORMANCE_SCHEMA_CLAUDE = {
+  type: 'object',
+  properties: { headline: { type: 'string' }, insights: { type: 'array', items: { type: 'string' } }, actions: { type: 'array', items: { type: 'string' } }, top_products: { type: 'array', items: { type: 'string' } } },
+  required: ['headline', 'insights', 'actions', 'top_products'],
+  additionalProperties: false,
+};
+const PERFORMANCE_SCHEMA_GEMINI = {
+  type: 'OBJECT',
+  properties: { headline: { type: 'STRING' }, insights: { type: 'ARRAY', items: { type: 'STRING' } }, actions: { type: 'ARRAY', items: { type: 'STRING' } }, top_products: { type: 'ARRAY', items: { type: 'STRING' } } },
+  required: ['headline', 'insights', 'actions', 'top_products'],
+};
+
+// Compute Weekly Metrics, verbatim logic.
+function computeWeeklyMetrics(lastResp, prevResp, now) {
+  function totals(edges) {
+    let revenue = 0;
+    const products = {};
+    for (const e of (edges || [])) {
+      revenue += parseFloat(e.node?.totalPriceSet?.shopMoney?.amount || 0);
+      for (const li of (e.node?.lineItems?.edges || [])) {
+        const t = li.node?.title || '';
+        if (!t) continue;
+        products[t] = (products[t] || 0) + (li.node?.quantity || 0);
+      }
+    }
+    return { revenue, products };
+  }
+  const last = totals(lastResp.data?.orders?.edges);
+  const prev = totals(prevResp.data?.orders?.edges);
+  const orders = (lastResp.data?.orders?.edges || []).length;
+  const prev_orders = (prevResp.data?.orders?.edges || []).length;
+  const revenue = Math.round(last.revenue * 100) / 100;
+  const prev_revenue = Math.round(prev.revenue * 100) / 100;
+  const aov = orders > 0 ? Math.round((revenue / orders) * 100) / 100 : 0;
+  const vs_last_week_pct = prev_revenue > 0 ? Math.round(((revenue - prev_revenue) / prev_revenue) * 1000) / 10 : 0;
+  const top_products = Object.entries(last.products).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([title, qty]) => title + ' x' + qty);
+  const week_start = new Date(now - 7 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  return { week_start, revenue, prev_revenue, orders, prev_orders, aov, vs_last_week_pct, top_products, top_products_text: top_products.join('; ') || 'none' };
+}
+
+function parsePerformanceReport(item, metrics, settings) {
+  const { parsed, parse_error, parse_error_message } = parseAiJson(item);
+  let headline = '';
+  let insights = [];
+  let actions = [];
+  let top_products = [];
+  let err = parse_error;
+  let errMsg = parse_error_message;
+  if (!err) {
+    if (typeof parsed !== 'object' || parsed === null || typeof parsed.headline !== 'string' || !Array.isArray(parsed.insights) || !Array.isArray(parsed.actions) || !Array.isArray(parsed.top_products)) {
+      err = true;
+      errMsg = 'AI reply JSON is missing headline (string), insights (array), actions (array), top_products (array).';
+    } else {
+      headline = parsed.headline.trim();
+      insights = parsed.insights;
+      actions = parsed.actions;
+      top_products = parsed.top_products;
+      if (!headline) { err = true; errMsg = 'AI returned an empty headline.'; }
+    }
+  }
+  return { report_email: settings.report_email, store_name: settings.store_name, week_start: metrics.week_start, revenue: metrics.revenue, orders: metrics.orders, aov: metrics.aov, vs_last_week_pct: metrics.vs_last_week_pct, headline, insights, actions, top_products, parse_error: err, parse_error_message: errMsg };
+}
+
+// Build Performance Report From Template, verbatim logic.
+function buildPerformanceReportFromTemplate(input, metrics, settings) {
+  const revenue = metrics.revenue ?? 0;
+  const prev_revenue = metrics.prev_revenue ?? 0;
+  const orders = metrics.orders ?? 0;
+  const prev_orders = metrics.prev_orders ?? 0;
+  const aov = metrics.aov ?? 0;
+  const pct = metrics.vs_last_week_pct ?? 0;
+  const top_products = Array.isArray(metrics.top_products) ? metrics.top_products.slice() : [];
+  const pctAbs = Math.abs(pct);
+  let headline = '';
+  if (pct > 0) headline = 'Revenue up ' + pctAbs + '% vs last week — $' + revenue + ' from ' + orders + ' orders.';
+  else if (pct < 0) headline = 'Revenue down ' + pctAbs + '% vs last week — $' + revenue + ' from ' + orders + ' orders.';
+  else headline = 'Revenue flat vs last week — $' + revenue + ' from ' + orders + ' orders.';
+  const insights = [];
+  insights.push('Revenue this week: $' + revenue + ' (last week: $' + prev_revenue + ').');
+  insights.push('Orders this week: ' + orders + ' (last week: ' + prev_orders + ').');
+  insights.push('Average order value: $' + aov + '.');
+  if (top_products.length) insights.push('Best seller: ' + top_products[0] + '.');
+  const actions = [];
+  if (pct < 0) actions.push('Check stock and pricing on the top seller');
+  const prev_aov = prev_orders > 0 ? Math.round((prev_revenue / prev_orders) * 100) / 100 : 0;
+  if (prev_orders > 0 && aov < prev_aov) actions.push('Consider a bundle or free-shipping threshold');
+  if (prev_orders > 0 && orders > prev_orders) actions.push('Keep the best seller in stock and featured');
+  return { report_email: settings.report_email, store_name: settings.store_name, week_start: metrics.week_start, revenue, orders, aov, vs_last_week_pct: pct, headline, insights: insights.slice(0, 4), actions: actions.slice(0, 3), top_products, parse_error: false, parse_error_message: '', fallback_used: true, fallback_reason: fallbackReasonOf(input) };
+}
+
+async function executeWeeklyReport(env, shop, state, now) {
+  const settings = { report_email: notifyEmailOf(state), store_name: seamStr(state, 'storeName', 'Atlas Apparel Demo') };
+  const iso = (t) => new Date(t).toISOString();
+  const lastResp = await shopifyGraphQL(env, shop, ORDERS_LAST_WEEK_QUERY, { q: 'created_at:>' + iso(now - 7 * 24 * 60 * 60 * 1000) });
+  const prevResp = await shopifyGraphQL(env, shop, ORDERS_PREV_WEEK_QUERY, { q: 'created_at:>' + iso(now - 14 * 24 * 60 * 60 * 1000) + ' AND created_at:<' + iso(now - 7 * 24 * 60 * 60 * 1000) });
+  if (!lastResp || !prevResp) return { executed: false, reason: 'orders-lookup-failed' };
+  const metrics = computeWeeklyMetrics(lastResp, prevResp, now);
+  const userText = `Week starting: ${metrics.week_start}\nRevenue this week: ${metrics.revenue} USD (previous week: ${metrics.prev_revenue} USD)\nOrders this week: ${metrics.orders} (previous week: ${metrics.prev_orders})\nAverage order value: ${metrics.aov} USD\nChange vs last week: ${metrics.vs_last_week_pct}%\nTop products: ${metrics.top_products_text}`;
+  const report = await aiOrTemplate(
+    env,
+    state,
+    {
+      claude: { model: 'claude-opus-5-5', system: PERFORMANCE_SYSTEM_PROMPT, user: userText, schema: PERFORMANCE_SCHEMA_CLAUDE, maxTokens: 1024 },
+      gemini: { model: env.HANDSOFF_GEMINI_MODEL || 'gemini-4-carbon', system: PERFORMANCE_SYSTEM_PROMPT, user: userText, schema: PERFORMANCE_SCHEMA_GEMINI, maxTokens: 1024 },
+    },
+    (item) => parsePerformanceReport(item, metrics, settings),
+    (input) => buildPerformanceReportFromTemplate(input, metrics, settings),
+  );
+  // Workflow H's "Alert AI Failed" node is dead in the source JSON
+  // (no incoming connection) — not sent, as in the original.
+  const text = report.headline + '\n\nRevenue: $' + report.revenue + ' (' + (report.vs_last_week_pct >= 0 ? '+' : '') + report.vs_last_week_pct + '% vs last week) · Orders: ' + report.orders + ' · Average order value: $' + report.aov + '\n\nWhat happened:\n' + report.insights.map((i) => '• ' + i).join('\n') + '\n\nDo this week:\n' + report.actions.map((a) => '• ' + a).join('\n') + '\n\nTop products:\n' + report.top_products.map((t) => '• ' + t).join('\n');
+  const sent = await sendMail(env, { to: settings.report_email, subject: 'Weekly report — ' + settings.store_name + ' — week of ' + report.week_start, text });
+  if (!sent.ok) {
+    await alertOwner(env, state, 'Workflow H — Gmail Send Report Email failed.', 'Workflow H — Gmail Send Report Email failed.\nThe weekly report was ready but the send returned no message ID.\nCheck the Gmail credential and the report address in the Report Settings node, then re-run.');
+    return { executed: false, reason: sent.reason || 'send-failed' };
+  }
+  return { executed: true, weekStart: report.week_start };
+}
+
+// ---------------------------------------------------------------------
+// Workflow F — Review Follow-up + Weekly Summary (three legs)
+//
+// Daily leg (review invites) and reminder leg run daily whenever F is
+// on; the weekly summary leg follows F's appstate schedule (Weekly on
+// Monday / Friday), matching the catalog, whose F schedule options
+// describe the summary. The n8n original runs the three legs on three
+// independent crons (10:00 / 10:30 / Mon 09:00).
+// ---------------------------------------------------------------------
+
+const FULFILLED_ORDERS_QUERY = 'query DeliveredOrders30Days($q: String!) { orders(first: 50, query: $q) { edges { node { id name email updatedAt customer { firstName } lineItems(first: 5) { edges { node { title } } } fulfillments { deliveredAt displayStatus updatedAt } } } } }';
+
+// Build Review List, verbatim logic. One adaptation at the boundary:
+// the workflow's GraphQL returns `fulfillments` as a plain array while
+// this code reads fulfillments.edges — the executor wraps the array
+// into { edges: [{ node }] } before the code runs (in n8n the same
+// mismatch exists in the shipped JSON).
+function buildReviewList(item, now, afterDeliveryDays, fallbackDays) {
+  const AFTER_DELIVERY_DAYS = (() => { const n = parseInt(afterDeliveryDays, 10); return Number.isFinite(n) ? n : 7; })();
+  const FALLBACK_DAYS = (() => { const n = parseInt(fallbackDays, 10); return Number.isFinite(n) ? n : 14; })();
+  const DAY = 24 * 60 * 60 * 1000;
+  function deliveredInfo(order) {
+    const fs = (order.fulfillments?.edges || []).map((e) => e.node || {});
+    let deliveredAt = null;
+    let proxyAt = null;
+    for (const f of fs) {
+      if (f.deliveredAt) {
+        const t = Date.parse(f.deliveredAt);
+        if (Number.isFinite(t) && (deliveredAt === null || t > deliveredAt)) deliveredAt = t;
+      } else if (f.displayStatus === 'DELIVERED' && f.updatedAt) {
+        const t = Date.parse(f.updatedAt);
+        if (Number.isFinite(t) && (proxyAt === null || t > proxyAt)) proxyAt = t;
+      }
+    }
+    if (deliveredAt !== null) return { at: deliveredAt, source: 'delivered_at' };
+    if (proxyAt !== null) return { at: proxyAt, source: 'fulfillment_updated_at' };
+    return { at: null, source: 'none' };
+  }
+  const edges = item.data?.orders?.edges || [];
+  const out = [];
+  for (const e of edges) {
+    const o = e.node || {};
+    const titles = (o.lineItems?.edges || []).map((li) => li.node?.title || '').filter(Boolean).join(', ');
+    const base = { order_number: o.name || '', customer_email: o.email || '', customer_name: (o.customer && o.customer.firstName) || '', product_titles: titles };
+    const d = deliveredInfo(o);
+    if (d.at !== null) {
+      const dueStart = d.at + AFTER_DELIVERY_DAYS * DAY;
+      const dueEnd = dueStart + DAY;
+      if (now >= dueStart && now < dueEnd) {
+        out.push({ ...base, no_orders: false, trigger: 'delivered', delivered_at: new Date(d.at).toISOString().slice(0, 10), delivery_date_source: d.source, review_after_days: AFTER_DELIVERY_DAYS });
+      }
+      continue;
+    }
+    const updated = Date.parse(o.updatedAt || '');
+    if (Number.isFinite(updated)) {
+      const dueStart = updated + FALLBACK_DAYS * DAY;
+      const dueEnd = dueStart + DAY;
+      if (now >= dueStart && now < dueEnd) {
+        out.push({ ...base, no_orders: false, trigger: 'fallback_order', delivered_at: '', delivery_date_source: 'none', review_after_days: FALLBACK_DAYS });
+      }
+    }
+  }
+  if (out.length === 0) {
+    return [{ no_orders: true, order_number: '', customer_email: '', customer_name: '', product_titles: '', trigger: '', delivered_at: '', delivery_date_source: 'none', review_after_days: AFTER_DELIVERY_DAYS }];
+  }
+  return out;
+}
+
+function reviewFormBase(state) {
+  // The Gmail node's expression is 'https://' + the configured value;
+  // the factory value is the literal placeholder below.
+  return seamStr(state, 'reviewFormUrl', 'REPLACE-WITH-YOUR-REVIEW-FORM-URL');
+}
+
+function reviewEmailText(item, state) {
+  const form = reviewFormBase(state);
+  const storeName = seamStr(state, 'storeName', 'Atlas Apparel Demo');
+  return (
+    'Hi ' + (item.customer_name || 'there') + ',\n\n' +
+    (item.trigger === 'delivered'
+      ? 'Your order ' + item.order_number + ' arrived on ' + item.delivered_at + '. How is your ' + item.product_titles + ' holding up?'
+      : 'It has been ' + item.review_after_days + ' days since your order ' + item.order_number + ' was fulfilled. How is your ' + item.product_titles + ' holding up?') + '\n\n' +
+    'How many stars would you give it? Tap your rating — it opens our review form with your stars already filled in:\n' +
+    '5 stars: https://' + form + '?order=' + encodeURIComponent(item.order_number) + '&stars=5\n' +
+    '4 stars: https://' + form + '?order=' + encodeURIComponent(item.order_number) + '&stars=4\n' +
+    '3 stars: https://' + form + '?order=' + encodeURIComponent(item.order_number) + '&stars=3\n' +
+    '2 stars: https://' + form + '?order=' + encodeURIComponent(item.order_number) + '&stars=2\n' +
+    '1 star: https://' + form + '?order=' + encodeURIComponent(item.order_number) + '&stars=1\n' +
+    '\nGave us 1–3 stars? Tell us what went wrong on the form — we read every reply and will make it right.\n' +
+    'Gave us 4–5 stars? Your public review helps a small store more than you know.\n\n' +
+    'Thank you — it genuinely helps a small store.\n\n' + storeName
+  );
+}
+
+function reviewEmailSubject(item) {
+  return 'How is your ' + (item.product_titles ? item.product_titles.split(',')[0] : 'order') + '? — a quick review helps';
+}
+
+async function executeReviewInvites(env, shop, state, now) {
+  const q = 'fulfillment_status:fulfilled AND updated_at:>' + new Date(now - 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const resp = await shopifyGraphQL(env, shop, FULFILLED_ORDERS_QUERY, { q });
+  if (!resp) return { executed: false, reason: 'orders-lookup-failed' };
+  // Boundary adaptation: wrap the plain fulfillments array into the
+  // { edges: [{ node }] } shape Build Review List reads.
+  const adapted = JSON.parse(JSON.stringify(resp));
+  for (const e of (adapted.data?.orders?.edges || [])) {
+    const f = e.node && e.node.fulfillments;
+    if (Array.isArray(f)) e.node.fulfillments = { edges: f.map((x) => ({ node: x })) };
+  }
+  const list = buildReviewList(adapted, now, seamStr(state, 'reviewAfterDeliveryDays', '__REVIEW_AFTER_DELIVERY_DAYS__'), seamStr(state, 'reviewDays', '__REVIEW_DAYS__'));
+  let sent = 0;
+  let failed = 0;
+  for (const item of list) {
+    if (item.no_orders) continue;
+    const res = await sendMail(env, { to: item.customer_email, subject: reviewEmailSubject(item), text: reviewEmailText(item, state) });
+    if (res.ok) {
+      sent++;
+    } else {
+      failed++;
+      await alertOwner(env, state, 'Workflow F — Gmail Send Review Email failed.', `Workflow F — Gmail Send Review Email failed.\nOrder: ${item.order_number} (${item.customer_email}).\nCheck the Gmail credential, then re-run the daily branch.`);
+    }
+    await appendSentLog(env, shop, 'F', {
+      timestamp: new Date(now).toISOString(),
+      order_number: item.order_number,
+      customer_email: item.customer_email,
+      product_titles: item.product_titles,
+      email_sent: res.ok ? 'true' : 'false',
+      status: res.ok ? 'sent' : 'failed',
+      customer_name: item.customer_name,
+      trigger: item.trigger,
+      delivered_at: item.delivered_at,
+    });
+  }
+  return { executed: true, invites: sent, failed };
+}
+
+// Build Reminder List, verbatim logic (rows = the KV sent log, the
+// cloud stand-in for the Review Requests sheet the node reads).
+function buildReminderList(rows, now, reminderDaysSetting) {
+  const REMINDER_DAYS = (() => { const n = parseInt(reminderDaysSetting, 10); return Number.isFinite(n) ? n : 4; })();
+  const DAY = 24 * 60 * 60 * 1000;
+  const reminded = new Set(rows.filter((r) => r.status === 'reminder_sent' || r.status === 'reminder_failed').map((r) => String(r.order_number || '')));
+  const dueDay = new Date(now - REMINDER_DAYS * DAY).toISOString().slice(0, 10);
+  const due = [];
+  const seen = new Set();
+  for (const r of rows) {
+    if (r.status !== 'sent') continue;
+    const order = String(r.order_number || '');
+    if (!order || reminded.has(order) || seen.has(order)) continue;
+    const sentAt = Date.parse(r.timestamp || '');
+    if (!Number.isFinite(sentAt)) continue;
+    if (new Date(sentAt).toISOString().slice(0, 10) !== dueDay) continue;
+    seen.add(order);
+    due.push({
+      order_number: order,
+      order_digits: order.replace(/\D/g, ''),
+      customer_email: r.customer_email || '',
+      customer_name: r.customer_name || '',
+      product_titles: r.product_titles || '',
+      delivered_at: r.delivered_at || '',
+      trigger: r.trigger || '',
+      invite_timestamp: r.timestamp || '',
+      reminder_days: REMINDER_DAYS,
+    });
+  }
+  return due;
+}
+
+function reviewReminderText(item, state) {
+  const form = reviewFormBase(state);
+  const storeName = seamStr(state, 'storeName', 'Atlas Apparel Demo');
+  return (
+    'Hi ' + (item.customer_name || 'there') + ',\n\n' +
+    'A few days ago we asked how your order ' + item.order_number + ' is holding up — just one quick nudge in case it slipped past you.\n\n' +
+    'How many stars would you give it? Tap your rating — it opens our review form with your stars already filled in:\n' +
+    '5 stars: https://' + form + '?order=' + encodeURIComponent(item.order_number) + '&stars=5\n' +
+    '4 stars: https://' + form + '?order=' + encodeURIComponent(item.order_number) + '&stars=4\n' +
+    '3 stars: https://' + form + '?order=' + encodeURIComponent(item.order_number) + '&stars=3\n' +
+    '2 stars: https://' + form + '?order=' + encodeURIComponent(item.order_number) + '&stars=2\n' +
+    '1 star: https://' + form + '?order=' + encodeURIComponent(item.order_number) + '&stars=1\n' +
+    '\nThank you — it genuinely helps a small store.\n\n' + storeName
+  );
+}
+
+// Reminder leg. The original checks the merchant's Gmail for a reply
+// before nudging ("Reply Received?" gate). The cloud has no mailbox
+// channel: the check is fail-closed — unless a reply-check function
+// is injected (env.HANDSOFF_REVIEW_REPLY_CHECK, used by tests), the
+// reminder is NOT sent, because "no reply" cannot be verified.
+async function executeReviewReminders(env, shop, state, now) {
+  const rows = await readSentLog(env, shop, 'F');
+  const due = buildReminderList(rows, now, seamStr(state, 'reviewReminderDays', '__REVIEW_REMINDER_DAYS__'));
+  if (due.length === 0) return { executed: true, reminders: 0 };
+  const check = typeof env.HANDSOFF_REVIEW_REPLY_CHECK === 'function' ? env.HANDSOFF_REVIEW_REPLY_CHECK : null;
+  let sent = 0;
+  let skipped = 0;
+  for (const item of due) {
+    const replied = check ? await check(item) : null;
+    if (replied !== false) { skipped++; continue; }
+    const res = await sendMail(env, {
+      to: item.customer_email,
+      subject: 'Quick nudge — how is your ' + (item.product_titles ? item.product_titles.split(',')[0] : 'order') + '?',
+      text: reviewReminderText(item, state),
+    });
+    await appendSentLog(env, shop, 'F', {
+      timestamp: new Date(now).toISOString(),
+      order_number: item.order_number,
+      customer_email: item.customer_email,
+      product_titles: item.product_titles,
+      email_sent: res.ok ? 'true' : 'false',
+      status: res.ok ? 'reminder_sent' : 'reminder_failed',
+      customer_name: item.customer_name,
+      trigger: 'reminder',
+      delivered_at: item.delivered_at,
+    });
+    if (res.ok) sent++; else skipped++;
+  }
+  return { executed: true, reminders: sent, skipped, reason: check ? undefined : 'no-reply-source' };
+}
+
+const REVIEW_SUMMARY_SYSTEM_PROMPT = `PROMPT v1.0 — Weekly Review Summary
+
+You summarize a week of customer review replies for a Shopify menswear store. Count ONLY the replies given — never invent a rating, a count, or a quote. Group recurring complaints into top_issues (at most 5, each one sentence, quoting no customer by name). action_items are at most 3 concrete next steps for the store owner. If there are zero replies, say so plainly in the summary and set both counts to 0.
+
+Return ONLY a JSON object with exactly these keys: {"summary": string (3-5 sentences), "positive_count": integer, "negative_count": integer, "top_issues": [strings], "action_items": [strings]}.`;
+
+const REVIEW_SUMMARY_SCHEMA_CLAUDE = {
+  type: 'object',
+  properties: { summary: { type: 'string' }, positive_count: { type: 'integer' }, negative_count: { type: 'integer' }, top_issues: { type: 'array', items: { type: 'string' } }, action_items: { type: 'array', items: { type: 'string' } } },
+  required: ['summary', 'positive_count', 'negative_count', 'top_issues', 'action_items'],
+  additionalProperties: false,
+};
+const REVIEW_SUMMARY_SCHEMA_GEMINI = {
+  type: 'OBJECT',
+  properties: { summary: { type: 'STRING' }, positive_count: { type: 'INTEGER' }, negative_count: { type: 'INTEGER' }, top_issues: { type: 'ARRAY', items: { type: 'STRING' } }, action_items: { type: 'ARRAY', items: { type: 'STRING' } } },
+  required: ['summary', 'positive_count', 'negative_count', 'top_issues', 'action_items'],
+};
+
+function parseReviewSummary(item, replies, now) {
+  const { parsed, parse_error, parse_error_message } = parseAiJson(item);
+  let summary = '';
+  let positive_count = 0;
+  let negative_count = 0;
+  let top_issues = [];
+  let action_items = [];
+  let err = parse_error;
+  let errMsg = parse_error_message;
+  if (!err) {
+    if (typeof parsed !== 'object' || parsed === null || typeof parsed.summary !== 'string' || typeof parsed.positive_count !== 'number' || typeof parsed.negative_count !== 'number' || !Array.isArray(parsed.top_issues) || !Array.isArray(parsed.action_items)) {
+      err = true;
+      errMsg = 'AI reply JSON is missing summary (string), positive_count (number), negative_count (number), top_issues (array), action_items (array).';
+    } else {
+      summary = parsed.summary.trim();
+      positive_count = parsed.positive_count;
+      negative_count = parsed.negative_count;
+      top_issues = parsed.top_issues;
+      action_items = parsed.action_items;
+      if (!summary) { err = true; errMsg = 'AI returned an empty summary.'; }
+    }
+  }
+  const replies_count = replies.filter((i) => i.snippet).length;
+  return { summary, positive_count, negative_count, top_issues, action_items, replies_count, week_start: new Date(now - 7 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10), parse_error: err, parse_error_message: errMsg };
+}
+
+// Build Review Summary From Template, verbatim logic.
+function buildReviewSummaryFromTemplate(input, replies, categoryKey, now) {
+  const POSITIVE_WORDS = ['love', 'great', 'excellent', 'happy', 'perfect', 'thank', 'amazing', 'recommend'];
+  const NEGATIVE_WORDS = ['broken', 'bad', 'poor', 'disappointed', 'wrong', 'late', 'damaged', 'allergic', 'refund'];
+  const CLUSTER_KEYWORDS = {
+    quality: ['poor quality', 'not as described', 'arrived damaged', 'hard to use', 'broken', 'defective', 'damaged', 'bad', 'poor'],
+    shipping: ['late', 'delay', 'delivery', 'tracking', 'shipped', 'arrived'],
+    'size-fit': ['runs large', 'runs small', 'size', 'fit'],
+    'wrong-item': ['wrong item', 'wrong'],
+    'skin-issue': ['allergic', 'allergy', 'breakout', 'irritating', 'greasy', 'no effect'],
+  };
+  const CATEGORY_CLUSTER_WORDS = {
+    apparel: { quality: ['pilling', 'shrinks', 'fading', 'loose threads'], 'size-fit': ['runs large', 'runs small'] },
+    beauty: { 'skin-issue': ['allergic reaction', 'breakout', 'greasy', 'irritating'], quality: ['pilling', 'no effect'] },
+    home: { quality: ['smell', 'odour', 'hard to assemble', 'chipped paint', 'wobbly', 'scratches'] },
+    electronics: { quality: ['overheating', 'laggy', 'poor battery', 'disconnects', 'noise'] },
+    generic: {},
+  };
+  const CLUSTER_ORDER = ['quality', 'shipping', 'size-fit', 'wrong-item', 'skin-issue'];
+  const CLUSTER_ACTIONS = {
+    shipping: 'Check delivery times with the carrier',
+    quality: 'Check quality control on the products mentioned in the reviews',
+    'size-fit': 'Review the size guide wording',
+    'wrong-item': 'Check picking and packing accuracy',
+    'skin-issue': 'Review the product ingredients and allergy warnings',
+  };
+  const clusters = {};
+  for (const c of CLUSTER_ORDER) clusters[c] = (CLUSTER_KEYWORDS[c] || []).slice();
+  const extra = CATEGORY_CLUSTER_WORDS[categoryKey] || {};
+  for (const c of Object.keys(extra)) {
+    if (clusters[c]) for (const w of extra[c]) if (!clusters[c].includes(w)) clusters[c].push(w);
+  }
+  function countHits(text, words) {
+    const t = String(text || '').toLowerCase();
+    let n = 0;
+    for (const w of words) if (t.includes(w)) n++;
+    return n;
+  }
+  const snippets = replies.filter((i) => i.snippet).map((i) => i.snippet);
+  let positive_count = 0;
+  let negative_count = 0;
+  const clusterCounts = {};
+  for (const s of snippets) {
+    const p = countHits(s, POSITIVE_WORDS);
+    const q = countHits(s, NEGATIVE_WORDS);
+    if (p > q) { positive_count++; continue; }
+    if (q > p) {
+      negative_count++;
+      let best = '';
+      let bestHits = 0;
+      for (const c of CLUSTER_ORDER) {
+        const h = countHits(s, clusters[c]);
+        if (h > bestHits) { bestHits = h; best = c; }
+      }
+      if (best) clusterCounts[best] = (clusterCounts[best] || 0) + 1;
+    }
+  }
+  const topClusters = Object.entries(clusterCounts).sort((a, b) => b[1] - a[1]).slice(0, 5);
+  const top_issues = topClusters.map(([c, n]) => c + ' (' + n + (n === 1 ? ' reply)' : ' replies)'));
+  const action_items = topClusters.slice(0, 3).map(([c]) => CLUSTER_ACTIONS[c]).filter(Boolean);
+  const replies_count = snippets.length;
+  const week_start = new Date(now - 7 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  let summary = '';
+  if (replies_count === 0) {
+    summary = 'This week we got no review replies.';
+  } else {
+    const top = topClusters.length ? topClusters[0][0] : '';
+    const variants = [
+      'This week we got ' + replies_count + ' review replies: ' + positive_count + ' positive, ' + negative_count + ' negative.' + (top ? ' The most mentioned issue was ' + top + '.' : ''),
+      'We received ' + replies_count + ' review replies this week (' + positive_count + ' positive, ' + negative_count + ' negative).' + (top ? ' The top issue was ' + top + '.' : ''),
+      replies_count + ' customers replied to our review request this week: ' + positive_count + ' positive and ' + negative_count + ' negative.' + (top ? ' Most mentioned: ' + top + '.' : ''),
+    ];
+    summary = variants[pickByHash(snippets[0] || week_start, variants.length)];
+  }
+  return { summary, positive_count, negative_count, top_issues, action_items, replies_count, week_start, parse_error: false, parse_error_message: '', fallback_used: true, fallback_reason: fallbackReasonOf(input) };
+}
+
+// Weekly summary leg. Its data source in the original is the
+// merchant's Gmail ("label:reviews newer_than:7d") — the cloud has no
+// mailbox to read, so without an injected replies source
+// (env.HANDSOFF_REVIEW_REPLIES, used by tests) the leg is skipped
+// with an explicit reason instead of fabricating a zero-reply report.
+async function executeReviewWeeklySummary(env, shop, state, now) {
+  const source = typeof env.HANDSOFF_REVIEW_REPLIES === 'function' ? env.HANDSOFF_REVIEW_REPLIES : null;
+  if (!source) return { executed: false, reason: 'no-reply-source' };
+  const replies = await source(shop);
+  const userText = 'Review replies this week (' + replies.filter((i) => i.snippet).length + ' messages):\n' + replies.filter((i) => i.snippet).map((i) => '- ' + i.snippet).join('\n');
+  const summary = await aiOrTemplate(
+    env,
+    state,
+    {
+      claude: { model: env.HANDSOFF_CLAUDE_MODEL_F || 'claude-sonnet-5-5', system: REVIEW_SUMMARY_SYSTEM_PROMPT, user: userText, schema: REVIEW_SUMMARY_SCHEMA_CLAUDE, maxTokens: 1024 },
+      gemini: { model: env.HANDSOFF_GEMINI_MODEL || 'gemini-4-carbon', system: REVIEW_SUMMARY_SYSTEM_PROMPT, user: userText, schema: REVIEW_SUMMARY_SCHEMA_GEMINI, maxTokens: 1024 },
+    },
+    (item) => parseReviewSummary(item, replies, now),
+    (input) => buildReviewSummaryFromTemplate(input, replies, templateCategoryKey(state.setup.category), now),
+  );
+  // Workflow F's "Alert AI Failed" node is dead in the source JSON —
+  // not sent, as in the original.
+  const text = `Weekly review summary (${summary.week_start} to today)\nReplies: ${summary.replies_count} · Positive: ${summary.positive_count} · Negative: ${summary.negative_count}\n\n${summary.summary}\n\nTop issues:\n${summary.top_issues.map((i) => '• ' + i).join('\n')}\n\nNext steps:\n${summary.action_items.map((a) => '• ' + a).join('\n')}`;
+  const sent = await sendMail(env, { to: notifyEmailOf(state), subject: 'Weekly review summary', text });
+  return { executed: sent.ok, reason: sent.ok ? undefined : sent.reason, replies: summary.replies_count };
+}
+
+// ---------------------------------------------------------------------
+// Workflow L — Customer Retention
+// ---------------------------------------------------------------------
+
+const RETENTION_ORDERS_QUERY = 'query Retention21DaysAgo($q: String!) { orders(first: 50, query: $q) { edges { node { id name createdAt email customer { id firstName tags amountSpent { amount } orders(first: 3, sortKey: CREATED_AT, reverse: true) { edges { node { createdAt } } } } lineItems(first: 5) { edges { node { title } } } } } } }';
+
+const REPURCHASE_SYSTEM_PROMPT = `PROMPT v1.0 — Repurchase Email
+
+You write a short personal repurchase email for a Shopify menswear store. Plain English, no hype, no emojis. Use ONLY the facts given — never invent a discount, a code, a price, a product, a delivery promise, or a store name. If offer_text is empty or still reads PASTE-YOUR-REAL-OFFER-HERE-OR-LEAVE-EMPTY, the email offers NO discount and NO code at all — just a personal note about the product they bought and an invitation to come back. If VIP member is yes, add one sentence welcoming them as a VIP member. Keep the body to 4-6 sentences. Sign off with exactly the store name given in the facts.
+
+Return ONLY a JSON object with exactly these keys: {"subject": string (under 60 characters), "body": string (4-6 sentences, plain text, no markdown)}.`;
+
+// Build Retention List, verbatim logic.
+function buildRetentionList(item) {
+  const edges = item.data?.orders?.edges || [];
+  if (edges.length === 0) { return [{ no_orders: true, order_number: '', customer_email: '', customer_name: '', product_titles: '', customer_id: '', customer_id_numeric: '', existing_tags: '', repurchased: false, lifetime_spent: 0, order_created_at: '' }]; }
+  return edges.map((e) => {
+    const o = e.node || {};
+    const c = o.customer || {};
+    const titles = (o.lineItems?.edges || []).map((li) => li.node?.title || '').filter(Boolean).join(', ');
+    const latest = (c.orders?.edges || [])[0]?.node?.createdAt || '';
+    const repurchased = !!(latest && o.createdAt && latest > o.createdAt);
+    const gid = c.id || '';
+    return { no_orders: false, order_number: o.name || '', customer_email: o.email || '', customer_name: c.firstName || '', product_titles: titles, customer_id: gid, customer_id_numeric: gid.split('/').pop() || '', existing_tags: (c.tags || []).join(', '), repurchased, lifetime_spent: parseFloat(c.amountSpent?.amount || '0') || 0, order_created_at: o.createdAt || '' };
+  });
+}
+
+function retentionFacts(row, state) {
+  return {
+    ...row,
+    store_name: seamStr(state, 'storeName', 'PASTE-YOUR-STORE-NAME-HERE'),
+    offer_text: seamStr(state, 'offerText', 'PASTE-YOUR-REAL-OFFER-HERE-OR-LEAVE-EMPTY'),
+  };
+}
+
+function repurchaseUserText(f) {
+  return `Customer: ${f.customer_name || 'there'} (${f.customer_email})\nStore name: ${f.store_name}\nBought 21 days ago: ${f.product_titles} (order ${f.order_number})\nLifetime spend: $${f.lifetime_spent}\nVIP member (lifetime spend $300 or more): ${(f.lifetime_spent || 0) >= 300 ? 'yes' : 'no'}\nOffer to include (empty or placeholder means NO offer): ${f.offer_text}`;
+}
+
+const REPURCHASE_SCHEMA_CLAUDE = {
+  type: 'object',
+  properties: { subject: { type: 'string' }, body: { type: 'string' } },
+  required: ['subject', 'body'],
+  additionalProperties: false,
+};
+const REPURCHASE_SCHEMA_GEMINI = {
+  type: 'OBJECT',
+  properties: { subject: { type: 'STRING' }, body: { type: 'STRING' } },
+  required: ['subject', 'body'],
+};
+
+function parseRepurchaseEmail(item, facts) {
+  const { parsed, parse_error, parse_error_message } = parseAiJson(item);
+  let subject = '';
+  let body = '';
+  let err = parse_error;
+  let errMsg = parse_error_message;
+  if (!err) {
+    if (typeof parsed !== 'object' || parsed === null || typeof parsed.subject !== 'string' || typeof parsed.body !== 'string') {
+      err = true;
+      errMsg = 'AI reply JSON is missing subject / body (strings).';
+    } else {
+      subject = parsed.subject.trim();
+      body = parsed.body.trim();
+      if (!subject || !body) { err = true; errMsg = 'AI returned an empty subject or body.'; }
+      else if (body.indexOf('PASTE-YOUR-STORE-NAME') !== -1) {
+        err = true;
+        errMsg = 'Email still contains the store-name placeholder — replace store_name in Set Retention Facts with your real store name.';
+      } else if ((!facts.offer_text || facts.offer_text.indexOf('PASTE-YOUR-REAL-OFFER') === 0) && /(discount|%\s*off|promo code|use code|coupon)/i.test(body)) {
+        err = true;
+        errMsg = 'Email offers a discount or code, but no real offer is configured (offer_text is empty). Refusing to send an invented offer.';
+      }
+    }
+  }
+  return { order_number: facts.order_number, customer_email: facts.customer_email, customer_name: facts.customer_name, product_titles: facts.product_titles, customer_id: facts.customer_id, customer_id_numeric: facts.customer_id_numeric, existing_tags: facts.existing_tags, lifetime_spent: facts.lifetime_spent, repurchased: facts.repurchased, no_orders: facts.no_orders, offer_text: facts.offer_text, subject, body, parse_error: err, parse_error_message: errMsg };
+}
+
+// Build Repurchase Email From Template, verbatim logic.
+function buildRepurchaseEmailFromTemplate(input, facts) {
+  const name = facts.customer_name || 'there';
+  const firstName = String(name).split(' ')[0] || 'there';
+  const products = facts.product_titles || '';
+  const firstProduct = String(products).split(',')[0].trim() || 'your last order';
+  const orderNumber = facts.order_number || '';
+  const storeName = facts.store_name || '';
+  const lifetimeSpent = Number(facts.lifetime_spent || 0);
+  const offerText = facts.offer_text || '';
+  const hasOffer = !!offerText && offerText.indexOf('PASTE-YOUR-REAL-OFFER') !== 0;
+  const isVip = lifetimeSpent >= 300;
+  const vipSentence = isVip ? ' You are one of our VIP members - thank you for shopping with us.' : '';
+  const offerSentence = hasOffer ? ' ' + offerText : '';
+  const base = {
+    order_number: facts.order_number, customer_email: facts.customer_email,
+    customer_name: facts.customer_name, product_titles: facts.product_titles,
+    customer_id: facts.customer_id, customer_id_numeric: facts.customer_id_numeric,
+    existing_tags: facts.existing_tags, lifetime_spent: facts.lifetime_spent,
+    repurchased: facts.repurchased, no_orders: facts.no_orders,
+    offer_text: facts.offer_text,
+    fallback_used: true, fallback_reason: fallbackReasonOf(input),
+  };
+  if (!storeName || storeName.indexOf('PASTE-YOUR-STORE-NAME') !== -1) {
+    return { ...base, subject: '', body: '', parse_error: true, parse_error_message: 'Email still contains the store-name placeholder - replace store_name in Set Retention Facts with your real store name.' };
+  }
+  function fitSubject(text) {
+    return text.length > 59 ? text.slice(0, 56) + '...' : text;
+  }
+  const subjects = [
+    'We miss you, ' + firstName,
+    'Come back and see what is new',
+    fitSubject(firstProduct + ' - still thinking about it?'),
+    fitSubject('It has been a while - ' + storeName),
+  ];
+  const bodies = [
+    'Hi ' + firstName + ', it has been three weeks since you picked up ' + products + ' (order ' + orderNumber + '). We hope you are enjoying it.' + vipSentence + offerSentence + ' Come back and take a look at what is new - we would love to see you again.\n\nBest regards,\n' + storeName,
+    'Hi ' + firstName + ', we noticed it has been a while since your order ' + orderNumber + ' for ' + products + '. How are you finding it?' + vipSentence + offerSentence + ' If you need anything else, we are here to help - and we would love to welcome you back.\n\nBest regards,\n' + storeName,
+    'Hi ' + firstName + ', thank you for shopping with us three weeks ago - ' + products + ' was a great choice.' + vipSentence + offerSentence + ' We have a few new arrivals you might like. Come and have a look when you have a moment.\n\nBest regards,\n' + storeName,
+  ];
+  const subject = subjects[pickByHash(facts.customer_email, subjects.length)];
+  const body = bodies[pickByHash(facts.customer_email, bodies.length)];
+  return { ...base, subject, body, parse_error: false, parse_error_message: '' };
+}
+
+async function executeCustomerRetention(env, shop, state, now) {
+  const iso = (t) => new Date(t).toISOString();
+  const q = 'fulfillment_status:fulfilled AND updated_at:>' + iso(now - 21 * 24 * 60 * 60 * 1000) + ' AND updated_at:<' + iso(now - 20 * 24 * 60 * 60 * 1000);
+  const resp = await shopifyGraphQL(env, shop, RETENTION_ORDERS_QUERY, { q });
+  if (!resp) return { executed: false, reason: 'orders-lookup-failed' };
+  const rows = buildRetentionList(resp);
+  let emailed = 0;
+  let vipTagged = 0;
+  let skipped = 0;
+  for (const row of rows) {
+    const facts = retentionFacts(row, state);
+    if (facts.repurchased || facts.no_orders) { skipped++; continue; }
+    const draft = await aiOrTemplate(
+      env,
+      state,
+      {
+        claude: { model: env.HANDSOFF_CLAUDE_MODEL_L || 'claude-sonnet-5-5', system: REPURCHASE_SYSTEM_PROMPT, user: repurchaseUserText(facts), schema: REPURCHASE_SCHEMA_CLAUDE, maxTokens: 1024 },
+        gemini: { model: env.HANDSOFF_GEMINI_MODEL || 'gemini-4-carbon', system: REPURCHASE_SYSTEM_PROMPT, user: repurchaseUserText(facts), schema: REPURCHASE_SCHEMA_GEMINI, maxTokens: 8192 },
+      },
+      (item) => parseRepurchaseEmail(item, facts),
+      (input) => buildRepurchaseEmailFromTemplate(input, facts),
+    );
+    if (draft.parse_error || !draft.subject || !draft.body) {
+      // Template OK? false -> Alert AI Failed (wired in workflow L).
+      await alertOwner(env, state, 'Workflow L — AI draft failed, template used instead.', `Workflow L — the AI draft failed, so the repurchase email was drafted from the template instead. Please check it before it goes out.\nError: ${draft.parse_error_message || 'No AI key configured (template mode).'}\nCustomer: ${facts.customer_email || 'unknown'}.\nThe repurchase email was drafted from the template.`);
+      skipped++;
+      continue;
+    }
+    const sent = await sendMail(env, { to: facts.customer_email, subject: draft.subject, text: draft.body });
+    if (!sent.ok) {
+      await alertOwner(env, state, 'Workflow L — Gmail Send Repurchase Email failed.', `Workflow L — Gmail Send Repurchase Email failed.\nOrder: ${facts.order_number} (${facts.customer_email}).\nCheck the Gmail credential, then re-run the daily branch.`);
+      skipped++;
+      continue;
+    }
+    emailed++;
+    if ((draft.lifetime_spent || 0) >= 300 && facts.customer_id_numeric) {
+      const tags = ((facts.existing_tags) ? facts.existing_tags + ', ' : '') + 'VIP-member';
+      const put = await shopifyRest(env, shop, `/admin/api/${ADMIN_API_VERSION}/customers/${facts.customer_id_numeric}.json`, {
+        method: 'PUT',
+        body: JSON.stringify({ customer: { id: facts.customer_id_numeric, tags } }),
+      });
+      if (put.json && put.json.customer) vipTagged++;
+    }
+  }
+  return { executed: true, emailed, vipTagged, skipped };
+}
+
+// ---------------------------------------------------------------------
+// Shared by I and K: outreach cap, discount find/renew/create, QR text
+// (the workflows share these node implementations almost verbatim)
+// ---------------------------------------------------------------------
+
+// Code - Outreach Cap, verbatim logic (rows = the KV sent log standing
+// in for the Sheets lookup; lookup failure is fail-closed).
+function computeOutreachCap(rows, lookupOk, now) {
+  const today = new Date(now).toISOString().slice(0, 10);
+  let sent_today = 0;
+  let lookup_ok = lookupOk;
+  for (const j of rows) {
+    if (j && j.error) { lookup_ok = false; break; }
+    const ts = typeof (j && j.timestamp) === 'string' ? j.timestamp.slice(0, 10) : '';
+    if (ts === today && j.email_sent === 'true') sent_today += 1;
+  }
+  const cap = 20;
+  const cap_ok = lookup_ok && sent_today < cap;
+  const cap_error = !lookup_ok ? 'lookup_failed' : (sent_today >= cap ? 'cap_reached' : '');
+  return { sent_today, outreach_daily_cap: cap, cap_ok, cap_error };
+}
+
+async function readSentLogSafe(env, shop, wf) {
+  try {
+    return { rows: await readSentLog(env, shop, wf), ok: true };
+  } catch {
+    return { rows: [], ok: false };
+  }
+}
+
+const FIND_DISCOUNT_QUERY = 'query CodeDiscountNodeByCode($code: String!) { codeDiscountNodeByCode(code: $code) { id codeDiscount { __typename ... on DiscountCodeBasic { endsAt startsAt status codes(first: 1) { nodes { code } } } } } }';
+const CREATE_DISCOUNT_MUTATION = 'mutation DiscountCodeBasicCreate($basicCodeDiscount: DiscountCodeBasicInput!) { discountCodeBasicCreate(basicCodeDiscount: $basicCodeDiscount) { codeDiscountNode { id } userErrors { field message } } }';
+const RENEW_DISCOUNT_MUTATION = 'mutation DiscountCodeBasicUpdate($id: ID!, $basicCodeDiscount: DiscountCodeBasicInput!) { discountCodeBasicUpdate(id: $id, basicCodeDiscount: $basicCodeDiscount) { codeDiscountNode { id } userErrors { field message } } }';
+
+// Find -> renew-or-create -> Discount Ready?, as wired in I and K.
+async function ensureDiscountCode(env, shop, { code, percent, days, title }) {
+  const found = await shopifyGraphQL(env, shop, FIND_DISCOUNT_QUERY, { code });
+  const node = found && found.data && found.data.codeDiscountNodeByCode;
+  const exists = !!found && !!found.data && !!node && !!node.id && !!node.codeDiscount && node.codeDiscount.__typename === 'DiscountCodeBasic';
+  const nowIso = new Date().toISOString();
+  const endsAt = new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
+  let result;
+  if (exists) {
+    result = await shopifyGraphQL(env, shop, RENEW_DISCOUNT_MUTATION, {
+      id: node.id,
+      basicCodeDiscount: { endsAt, customerGets: { value: { percentage: percent / 100 }, items: { all: true } } },
+    });
+  } else {
+    result = await shopifyGraphQL(env, shop, CREATE_DISCOUNT_MUTATION, {
+      basicCodeDiscount: {
+        title,
+        code,
+        startsAt: nowIso,
+        endsAt,
+        context: { all: 'ALL' },
+        customerGets: { value: { percentage: percent / 100 }, items: { all: true } },
+        usageLimit: 100,
+        appliesOncePerCustomer: true,
+      },
+    });
+  }
+  const d = result && result.data;
+  const ready = !!d && ((!!d.discountCodeBasicCreate && !!d.discountCodeBasicCreate.codeDiscountNode && !!d.discountCodeBasicCreate.codeDiscountNode.id && (!d.discountCodeBasicCreate.userErrors || d.discountCodeBasicCreate.userErrors.length === 0)) || (!!d.discountCodeBasicUpdate && !!d.discountCodeBasicUpdate.codeDiscountNode && !!d.discountCodeBasicUpdate.codeDiscountNode.id && (!d.discountCodeBasicUpdate.userErrors || d.discountCodeBasicUpdate.userErrors.length === 0)));
+  const errorText = (result && result.error && result.error.message) || d?.discountCodeBasicCreate?.userErrors?.[0]?.message || d?.discountCodeBasicUpdate?.userErrors?.[0]?.message || 'See the n8n execution log.';
+  return { ready, errorText, result };
+}
+
+// Code - Build Discount QR, verbatim logic. The HTTP fetch result is
+// injected: fetchDiscountQr() returns { ran, pngOk }. Because
+// sendMail() is text-only, a fetched PNG cannot be attached — the
+// caller always sends the workflow's No-QR body (identical text); the
+// qr_text field below still reports the QR state exactly as the
+// workflow computes it.
+async function fetchDiscountQr(qrImageUrl) {
+  try {
+    const res = await fetch(qrImageUrl);
+    if (!res.ok) return { ran: true, pngOk: false };
+    const type = res.headers.get('content-type') || '';
+    const buf = await res.arrayBuffer();
+    return { ran: true, pngOk: type.includes('image/png') && buf.byteLength > 0 };
+  } catch {
+    return { ran: true, pngOk: false };
+  }
+}
+
+function buildDiscountQrFields({ base, discountCode, discountPercent, discountDays, storeDomain, qrFetch }) {
+  const discount_url = discountCode ? ('https://' + storeDomain + '/discount/' + encodeURIComponent(discountCode)) : '';
+  const qr_image_url = discount_url ? ('https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=' + encodeURIComponent(discount_url)) : '';
+  let qr_png_ok = false;
+  let qr_error = '';
+  if (!discountCode) {
+    qr_error = 'no discount code, QR skipped.';
+  } else if (!qrFetch || !qrFetch.ran) {
+    qr_error = 'QR fetch did not run (discount create/renew failed), QR skipped.';
+  } else if (!qrFetch.pngOk) {
+    qr_error = 'QR fetch failed or returned a non-PNG response.';
+  } else {
+    qr_png_ok = true;
+  }
+  const discount_text = discountCode ? ('Discount code: ' + discountCode + ' (' + discountPercent + '% off, ' + discountDays + ' days). Redeem: ' + discount_url) : 'Discount code: none (code create/renew failed — promo sent without a code).';
+  const qr_text = qr_png_ok ? ('QR code for the discount link (attached as PNG): ' + qr_image_url) : ('QR code: not available (' + qr_error + '). Discount link: ' + (discount_url || 'none') + '.');
+  return { ...base, discount_code: discountCode, discount_url, qr_image_url, qr_png_ok, qr_error, discount_text, qr_text };
+}
+
+// ---------------------------------------------------------------------
+// Workflow E — Abandoned Cart Recovery
+//
+// Trigger: checkouts/create webhook. The n8n original waits 30
+// minutes inside the execution, checks for a placed order, drafts
+// both emails at once, sends #1, waits 2 days, re-checks, sends #2.
+// The cloud form stores a delayed job in KV at webhook time; the
+// scheduler tick advances it. Job shape:
+//   job:E:{shop} -> [ { checkoutId, facts, stage, dueAt, draft } ]
+// stage 'email1': due 30 min after the checkout; on the tick: order
+//   check -> draft both -> send #1 -> stage 'email2', due +2 days,
+//   draft stored. stage 'email2': re-check -> send #2 -> done.
+// If E is switched off after enqueue, the job is dropped at its next
+// stage (the switch must mean something; the original has no
+// equivalent because its executions are already running).
+// ---------------------------------------------------------------------
+
+const ORDERS_BY_EMAIL_QUERY_E = 'query OrdersByEmail($q: String!) { orders(first: 1, query: $q) { edges { node { id name } } } }';
+
+const RECOVERY_SYSTEM_PROMPT = `PROMPT v1.0 — Cart Recovery Emails
+
+You write abandoned-cart recovery emails for a Shopify menswear store. Plain English, no hype, no emojis, personal tone, first name only. Use ONLY the facts given — never invent a discount, a deadline, or stock pressure. Email 1 (30 minutes after abandonment): short, friendly, mentions ONE product by name and the checkout link. Email 2 (day 2): shorter still, a plain reminder, no fake urgency, no invented offer.
+
+Return ONLY a JSON object with exactly these keys: {"email_1_subject": string, "email_1_body": string, "email_2_subject": string, "email_2_body": string}. Both bodies must include the checkout URL exactly as given.`;
+
+const RECOVERY_SCHEMA_CLAUDE = {
+  type: 'object',
+  properties: { email_1_subject: { type: 'string' }, email_1_body: { type: 'string' }, email_2_subject: { type: 'string' }, email_2_body: { type: 'string' } },
+  required: ['email_1_subject', 'email_1_body', 'email_2_subject', 'email_2_body'],
+  additionalProperties: false,
+};
+const RECOVERY_SCHEMA_GEMINI = {
+  type: 'OBJECT',
+  properties: { email_1_subject: { type: 'STRING' }, email_1_body: { type: 'STRING' }, email_2_subject: { type: 'STRING' }, email_2_body: { type: 'STRING' } },
+  required: ['email_1_subject', 'email_1_body', 'email_2_subject', 'email_2_body'],
+};
+
+// Checkout Facts, verbatim logic.
+function checkoutFacts(item) {
+  const line_items = item.line_items || [];
+  const items_summary = line_items.map((li) => (li.title || '') + ' x' + (li.quantity || 1)).join('; ');
+  const has_email = !!(item.email && String(item.email).includes('@'));
+  const has_items = line_items.length > 0;
+  return { checkout_id: item.id || '', customer_email: item.email || '', customer_name: (item.customer && item.customer.first_name) || '', items_count: line_items.length, items_summary, checkout_total: item.total_price || '', currency: item.currency || 'USD', checkout_url: item.abandoned_checkout_url || '', abandoned_at: item.created_at || '', has_email, has_items };
+}
+
+function parseRecoveryEmails(item, facts) {
+  const { parsed, parse_error, parse_error_message } = parseAiJson(item);
+  let email_1_subject = '';
+  let email_1_body = '';
+  let email_2_subject = '';
+  let email_2_body = '';
+  let err = parse_error;
+  let errMsg = parse_error_message;
+  if (!err) {
+    const keys = ['email_1_subject', 'email_1_body', 'email_2_subject', 'email_2_body'];
+    if (typeof parsed !== 'object' || parsed === null || keys.some((k) => typeof parsed[k] !== 'string' || !parsed[k].trim())) {
+      err = true;
+      errMsg = 'AI reply JSON is missing one of email_1_subject, email_1_body, email_2_subject, email_2_body (all non-empty strings).';
+    } else {
+      email_1_subject = parsed.email_1_subject.trim();
+      email_1_body = parsed.email_1_body.trim();
+      email_2_subject = parsed.email_2_subject.trim();
+      email_2_body = parsed.email_2_body.trim();
+      const url = facts.checkout_url;
+      if (url && (!email_1_body.includes(url) || !email_2_body.includes(url))) {
+        err = true;
+        errMsg = 'AI reply is missing the checkout URL in one of the email bodies.';
+      }
+    }
+  }
+  return { customer_email: facts.customer_email, checkout_total: facts.checkout_total, items_count: facts.items_count, email_1_subject, email_1_body, email_2_subject, email_2_body, parse_error: err, parse_error_message: errMsg };
+}
+
+// Build Recovery Emails From Template, verbatim logic. The discount
+// sentence appears only when the buyer configured all three discount
+// settings (the wizard substitutes __DISCOUNT_IN_SECOND_EMAIL__ /
+// __DISCOUNT_CODE__ / __DISCOUNT_PERCENT__ from the same buyer
+// discount settings K uses).
+function buildRecoveryEmailsFromTemplate(input, facts, state) {
+  const firstName = facts.customer_name || 'there';
+  const itemsSummary = facts.items_summary || '';
+  const firstItem = itemsSummary.split('; ')[0].replace(/ x\d+$/, '') || 'your item';
+  const itemCount = facts.items_count || 0;
+  const total = facts.checkout_total || '';
+  const currency = facts.currency || 'USD';
+  const url = facts.checkout_url || '';
+  const discountOn = state.setup.discountInSecondEmail === true || state.setup.discountInSecondEmail === 'true';
+  const discountCode = seamStr(state, 'discountCode', '__DISCOUNT_CODE__');
+  const discountPercent = seamStr(state, 'discountPercent', '__DISCOUNT_PERCENT__');
+  const hasDiscount = discountOn && discountCode && !discountCode.startsWith('__') && discountPercent && /^\d+$/.test(discountPercent);
+  const discountSentence = hasDiscount ? ' As a thank-you, use code ' + discountCode + ' for ' + discountPercent + '% off your order.' : '';
+  const moreItems = itemCount > 1 ? ' and ' + (itemCount - 1) + ' more item' + (itemCount - 1 > 1 ? 's' : '') : '';
+  const email1 = [
+    { subject: 'You left something in your cart', body: 'Hi ' + firstName + ', you left ' + firstItem + ' in your cart. Your total is ' + total + ' ' + currency + '. You can pick up right where you left off: ' + url },
+    { subject: 'Your cart is still waiting for you', body: 'Hi ' + firstName + ', just a quick note - ' + firstItem + ' is still in your cart (' + total + ' ' + currency + '). Finish your checkout here: ' + url + ' No rush, it is saved for you.' },
+    { subject: 'Still thinking it over?', body: 'Hi ' + firstName + ', we saved your cart for you - ' + firstItem + moreItems + '. Your total is ' + total + ' ' + currency + '. Come back anytime: ' + url },
+    { subject: firstItem + ' is waiting in your cart', body: 'Hi ' + firstName + ', ' + firstItem + ' is still waiting for you. Your cart total is ' + total + ' ' + currency + '. Checkout here when you are ready: ' + url },
+  ];
+  const email2 = [
+    { subject: 'A quick reminder about your cart', body: 'Hi ' + firstName + ', just a reminder - your cart is still here: ' + url + discountSentence },
+    { subject: 'Your cart is still saved', body: 'Hi ' + firstName + ', your cart with ' + firstItem + ' is still saved. You can check out anytime: ' + url + discountSentence },
+    { subject: "Don't forget your cart", body: 'Hi ' + firstName + ', a quick nudge - ' + firstItem + ' is still in your cart. Here is your checkout link: ' + url + discountSentence },
+  ];
+  const e1 = email1[pickByHash(facts.checkout_id, email1.length)];
+  const e2 = email2[pickByHash(facts.checkout_id, email2.length)];
+  return { customer_email: facts.customer_email, checkout_total: facts.checkout_total, items_count: facts.items_count, email_1_subject: e1.subject, email_1_body: e1.body, email_2_subject: e2.subject, email_2_body: e2.body, parse_error: false, parse_error_message: '', fallback_used: true, fallback_reason: fallbackReasonOf(input) };
+}
+
+async function readCheckoutJobs(env, shop) {
+  const raw = await env.OAUTH_STORE.get(`job:E:${shop}`);
+  if (!raw) return [];
+  try {
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
+async function saveCheckoutJobs(env, shop, jobs) {
+  await env.OAUTH_STORE.put(`job:E:${shop}`, JSON.stringify(jobs));
+}
+
+async function enqueueCheckoutJob(env, shop, checkout) {
+  const facts = checkoutFacts(checkout);
+  if (!facts.has_email || !facts.has_items) return { executed: false, reason: 'no-email-or-items' };
+  const jobs = await readCheckoutJobs(env, shop);
+  if (jobs.some((j) => String(j.checkoutId) === String(facts.checkout_id))) {
+    return { executed: false, reason: 'duplicate' };
+  }
+  jobs.push({ checkoutId: facts.checkout_id, facts, stage: 'email1', dueAt: Date.now() + 30 * 60 * 1000, draft: null });
+  await saveCheckoutJobs(env, shop, jobs);
+  return { executed: true, queued: true, stage: 'email1' };
+}
+
+async function checkOrderPlaced(env, shop, facts) {
+  const q = 'email:' + facts.customer_email + ' AND created_at:>' + facts.abandoned_at;
+  const resp = await shopifyGraphQL(env, shop, ORDERS_BY_EMAIL_QUERY_E, { q });
+  return (resp?.data?.orders?.edges?.length || 0) > 0;
+}
+
+async function processCheckoutJobs(env, shop, state, now) {
+  const jobs = await readCheckoutJobs(env, shop);
+  if (jobs.length === 0) return { processed: 0 };
+  const remaining = [];
+  let processed = 0;
+  for (const job of jobs) {
+    if (job.dueAt > now) { remaining.push(job); continue; }
+    processed++;
+    if (!automationEnabled(state, 'E')) {
+      console.log(`exec E shop=${shop} checkout=${job.checkoutId} dropped=automation-off`);
+      continue;
+    }
+    try {
+      if (job.stage === 'email1') {
+        if (await checkOrderPlaced(env, shop, job.facts)) continue; // recovered — done
+        const userText = `Customer first name: ${job.facts.customer_name}\nCustomer email: ${job.facts.customer_email}\nCart items: ${job.facts.items_summary}\nCart total: ${job.facts.checkout_total} ${job.facts.currency}\nCheckout URL: ${job.facts.checkout_url}`;
+        const draft = await aiOrTemplate(
+          env,
+          state,
+          {
+            claude: { model: 'claude-opus-5-5', system: RECOVERY_SYSTEM_PROMPT, user: userText, schema: RECOVERY_SCHEMA_CLAUDE, maxTokens: 1024 },
+            gemini: { model: env.HANDSOFF_GEMINI_MODEL || 'gemini-4-carbon', system: RECOVERY_SYSTEM_PROMPT, user: userText, schema: RECOVERY_SCHEMA_GEMINI, maxTokens: 8192 },
+          },
+          (item) => parseRecoveryEmails(item, job.facts),
+          (input) => buildRecoveryEmailsFromTemplate(input, job.facts, state),
+        );
+        // Workflow E's "Alert AI Failed" node is dead in the source
+        // JSON — no AI-failure alert is sent, as in the original.
+        const sent = await sendMail(env, { to: job.facts.customer_email, subject: draft.email_1_subject, text: draft.email_1_body });
+        if (!sent.ok) {
+          await alertOwner(env, state, 'Workflow E — Gmail Send Recovery Email failed.', `Workflow E — Gmail Send Recovery Email failed.\nThe Claude draft was ready but the send returned no message ID.\nCheckout: ${job.facts.customer_email}.\nCheck the Gmail credential and the send-to address, then re-run.`);
+          continue; // Recovery Email Sent? false — no day-2 wait, as wired
+        }
+        remaining.push({ ...job, stage: 'email2', dueAt: now + 2 * 24 * 60 * 60 * 1000, draft: { email_2_subject: draft.email_2_subject, email_2_body: draft.email_2_body } });
+      } else if (job.stage === 'email2') {
+        if (await checkOrderPlaced(env, shop, job.facts)) continue; // recovered — done
+        await sendMail(env, { to: job.facts.customer_email, subject: job.draft.email_2_subject, text: job.draft.email_2_body });
+      }
+    } catch (e) {
+      console.log(`exec E shop=${shop} checkout=${job.checkoutId} error=${String(e?.message ?? e).slice(0, 200)}`);
+      remaining.push(job);
+    }
+  }
+  await saveCheckoutJobs(env, shop, remaining);
+  return { processed };
+}
+
+// ---------------------------------------------------------------------
+// Workflows I + K — promo / acquisition packs.
+// The WORD_BANK and the small helpers below are byte-identical in the
+// two workflows' template nodes; they are defined once here and used
+// by both builders.
+// ---------------------------------------------------------------------
+
+const PACK_WORD_BANK = {
+  apparel: {
+    adjectives: ['soft', 'breathable', 'structured', 'versatile', 'durable', 'good drape', 'pill-resistant', 'skin-friendly', 'lightweight', 'easy to layer'],
+    scenes: ['commute', 'everyday', 'travel', 'between seasons', 'date night'],
+    tags: ['#menswear', '#minimalstyle', '#everydayessentials', '#capsulewardrobe', '#qualitybasics', '#wardrobebasics'],
+  },
+  beauty: {
+    adjectives: ['hydrating', 'brightening', 'long-wearing', 'gentle', 'hypoallergenic', 'lightweight', 'non-comedogenic', 'blends easily'],
+    scenes: ['morning and night routine', 'workday makeup', 'sensitive skin', 'seasonal change'],
+    tags: ['#skincare', '#glowingskin', '#cleanbeauty', '#selfcare', '#makeuproutine', '#beautyfinds'],
+  },
+  home: {
+    adjectives: ['space-saving', 'durable', 'quiet', 'easy to clean', 'sturdy', 'moisture-resistant', 'tool-free assembly'],
+    scenes: ['living room', 'bedroom', 'small space', 'renting', 'moving'],
+    tags: ['#homedecor', '#smallspace', '#organization', '#cozyhome', '#homefinds', '#apartmentliving'],
+  },
+  electronics: {
+    adjectives: ['long battery life', 'fast charging', 'quiet', 'high-resolution', 'portable', 'wide compatibility', 'low latency'],
+    scenes: ['office', 'travel', 'commute', 'outdoors', 'home'],
+    tags: ['#tech', '#gadgets', '#workfromhome', '#edc', '#techtok', '#desksetup'],
+  },
+  generic: {
+    adjectives: ['durable', 'easy to use', 'reliable', 'good value', 'portable', 'simple setup'],
+    scenes: ['everyday', 'gifting', 'home', 'travel'],
+    tags: ['#newarrival', '#musthave', '#shoplocal', '#giftideas', '#dailyessentials'],
+  },
+};
+
+function capFirst(s) { return s ? s.charAt(0).toUpperCase() + s.slice(1) : s; }
+function truncNoWord(s, max) {
+  s = String(s == null ? '' : s);
+  if (s.length <= max) return s;
+  let cut = s.slice(0, max);
+  const sp = cut.lastIndexOf(' ');
+  if (sp > 0) cut = cut.slice(0, sp);
+  return cut.trim();
+}
+function appendKeepingTail(head, tail, max) {
+  head = String(head == null ? '' : head);
+  tail = String(tail == null ? '' : tail);
+  if (!tail) return truncNoWord(head, max);
+  if (head.length + 1 + tail.length <= max) return head + ' ' + tail;
+  if (tail.length >= max) return truncNoWord(tail, max);
+  return truncNoWord(head, max - tail.length - 1) + ' ' + tail;
+}
+function joinSentences(parts) {
+  return parts.filter(function (p) { return p && String(p).trim(); }).join(' ');
+}
+
+function packRotParts(bank, rotKey, productType) {
+  const adj = bank.adjectives[pickByHash(rotKey + ':adj', bank.adjectives.length)];
+  const scene = bank.scenes[pickByHash(rotKey + ':scene', bank.scenes.length)];
+  const typeWord = (/^[A-Za-z][A-Za-z-]{1,19}$/.test(productType)) ? productType.toLowerCase() : 'piece';
+  const typeSlug = productType.toLowerCase().replace(/[^a-z0-9]+/g, '');
+  const typeTag = (typeWord !== 'piece' && typeSlug.length >= 2 && typeSlug.length <= 20) ? '#' + typeSlug : '';
+  const tagCount = typeTag ? 4 : 5;
+  const tagStart = pickByHash(rotKey + ':tags', bank.tags.length);
+  const hashtags = [];
+  for (let i = 0; i < tagCount; i++) hashtags.push(bank.tags[(tagStart + i) % bank.tags.length]);
+  if (typeTag) hashtags.push(typeTag);
+  return { adj, scene, typeWord, hashtags };
+}
+
+// ---------------------------------------------------------------------
+// Workflow I — New Product Multi-channel Promo (products/create)
+// ---------------------------------------------------------------------
+
+const PROMO_SYSTEM_PROMPT = `PROMPT v1.0 — Promo Pack
+
+You write launch copy for a new menswear product for a Shopify store. Plain English, no hype, no emojis. Use ONLY the facts given — never invent fabric, fit, care, or a discount. Four pieces: (1) Instagram caption: 2-3 short sentences + a call to action, no more than 5 hashtags, hashtags as a separate array. (2) Pinterest title (max 60 chars) + description (max 200 chars). (3) X post: ONE post, max 280 characters, product name + one fact + the product URL. (4) Email subject (max 60 chars) + email body (3-5 sentences, plain text).
+
+Return ONLY a JSON object with exactly these keys: {"instagram_caption": string, "instagram_hashtags": [strings, at most 5], "pinterest_title": string, "pinterest_description": string, "x_post": string (max 280 chars), "email_subject": string, "email_body": string}.`;
+
+const TARGET_LIST_SYSTEM_PROMPT = `PROMPT v1.0 — Target List
+
+You suggest candidate outreach targets for a new menswear product for a Shopify store. Plain English, no hype, no emojis. Use ONLY the facts given — never invent fabric, fit, care, a price, or a discount. Suggest up to 10 candidate targets who might genuinely want to hear about this product: menswear creators, bloggers, local shops, coaches, or communities that fit the product category. Each target: {name, channel, why}. NEVER invent contact details — always leave contact as an empty string. The owner verifies every contact before ANY outreach happens; nothing is ever sent automatically.
+
+Return ONLY a JSON object with exactly these keys: {"targets": [{"name": string, "channel": string, "why": string, "contact": string (always "")}]}.`;
+
+const PACK_SCHEMA_CLAUDE = {
+  type: 'object',
+  properties: {
+    instagram_caption: { type: 'string' }, instagram_hashtags: { type: 'array', items: { type: 'string' } },
+    pinterest_title: { type: 'string' }, pinterest_description: { type: 'string' }, x_post: { type: 'string' },
+    email_subject: { type: 'string' }, email_body: { type: 'string' },
+  },
+  required: ['instagram_caption', 'instagram_hashtags', 'pinterest_title', 'pinterest_description', 'x_post', 'email_subject', 'email_body'],
+  additionalProperties: false,
+};
+const PACK_SCHEMA_GEMINI = {
+  type: 'OBJECT',
+  properties: {
+    instagram_caption: { type: 'STRING' }, instagram_hashtags: { type: 'ARRAY', items: { type: 'STRING' } },
+    pinterest_title: { type: 'STRING' }, pinterest_description: { type: 'STRING' }, x_post: { type: 'STRING' },
+    email_subject: { type: 'STRING' }, email_body: { type: 'STRING' },
+  },
+  required: ['instagram_caption', 'instagram_hashtags', 'pinterest_title', 'pinterest_description', 'x_post', 'email_subject', 'email_body'],
+};
+const TARGET_LIST_SCHEMA_CLAUDE = {
+  type: 'object',
+  properties: {
+    targets: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: { name: { type: 'string' }, channel: { type: 'string' }, why: { type: 'string' }, contact: { type: 'string' } },
+        required: ['name', 'channel', 'why', 'contact'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['targets'],
+  additionalProperties: false,
+};
+
+function promoFacts(shop, product) {
+  return {
+    product_id: String(product.id ?? ''),
+    product_title: product.title || '',
+    product_type: product.product_type || '',
+    vendor: product.vendor || '',
+    price: (product.variants && product.variants[0]) ? product.variants[0].price : '',
+    material_facts: product.tags || '',
+    photo_url: (product.images && product.images[0]) ? product.images[0].src : '',
+    product_url: 'https://' + shop + '/products/' + (product.handle || ''),
+    discount_code: 'LAUNCH-10-' + new Date().toISOString().slice(0, 10),
+    discount_percent: 10,
+    discount_days: 7,
+  };
+}
+
+function promoUserText(f) {
+  return `Product title: ${f.product_title}\nProduct type: ${f.product_type}\nVendor: ${f.vendor}\nPrice (USD): ${f.price}\nMaterial / tag facts: ${f.material_facts}\nPhoto URL: ${f.photo_url}\nProduct URL: ${f.product_url}`;
+}
+
+function validatePack(parsed) {
+  const keys = ['instagram_caption', 'instagram_hashtags', 'pinterest_title', 'pinterest_description', 'x_post', 'email_subject', 'email_body'];
+  if (typeof parsed !== 'object' || parsed === null || keys.some((k) => parsed[k] === undefined)) {
+    return { error: 'AI reply JSON is missing one of instagram_caption, instagram_hashtags, pinterest_title, pinterest_description, x_post, email_subject, email_body.' };
+  }
+  if (!Array.isArray(parsed.instagram_hashtags) || parsed.instagram_hashtags.length > 5) {
+    return { error: 'AI reply has more than 5 Instagram hashtags.' };
+  }
+  if (typeof parsed.x_post !== 'string' || parsed.x_post.length > 280) {
+    return { error: 'AI X post is over 280 characters (' + (parsed.x_post || '').length + ').' };
+  }
+  if (typeof parsed.pinterest_title !== 'string' || parsed.pinterest_title.length > 60) {
+    return { error: 'AI Pinterest title is over 60 characters.' };
+  }
+  return { pack: parsed };
+}
+
+function parsePromoPack(item, facts) {
+  const { parsed, parse_error, parse_error_message } = parseAiJson(item);
+  let pack = null;
+  let err = parse_error;
+  let errMsg = parse_error_message;
+  if (!err) {
+    const v = validatePack(parsed);
+    if (v.error) { err = true; errMsg = v.error; } else pack = v.pack;
+  }
+  return { product_id: facts.product_id, product_title: facts.product_title, price: facts.price, owner_email: facts.owner_email, pack, x_post_chars: pack ? pack.x_post.length : 0, parse_error: err, parse_error_message: errMsg };
+}
+
+// Build Promo Pack From Template (workflow I), verbatim logic.
+function buildPromoPackFromTemplate(input, facts, categoryKey, now) {
+  const bank = PACK_WORD_BANK[categoryKey] || PACK_WORD_BANK.generic;
+  const title = (facts.product_title || '').trim();
+  const productType = (facts.product_type || '').trim();
+  const price = (facts.price || '').trim();
+  const material = (facts.material_facts || '').trim();
+  const productUrl = (facts.product_url || '').trim();
+  const weekKey = isoWeekKey(now);
+  const rotKey = (facts.product_id || title) + '|' + weekKey;
+  const { adj, scene, typeWord, hashtags } = packRotParts(bank, rotKey, productType);
+  const materialSentence = material ? 'Made with ' + truncNoWord(material, 80) + '.' : '';
+  const priceText = price ? '$' + price : '';
+  const urlPart = productUrl ? 'Shop now: ' + productUrl : '';
+  const ig = [
+    joinSentences([title + ' is new.', capFirst(adj) + ' ' + typeWord + ' for ' + scene + '.', priceText ? 'It is ' + priceText + '.' : '', urlPart]),
+    joinSentences(['New in: ' + title + '.', capFirst(adj) + ' and made for ' + scene + '.', productUrl ? 'See it here: ' + productUrl : '']),
+    joinSentences([title + ' — ' + adj + ' ' + typeWord + ' for ' + scene + '.', priceText ? 'It is ' + priceText + '.' : '', urlPart]),
+    joinSentences(['Meet ' + title + '.', materialSentence, 'Made for ' + scene + '.', urlPart]),
+    joinSentences([title + ' is here — ' + adj + ' ' + typeWord + (priceText ? ', ' + priceText : '') + '.', 'Made for ' + scene + (productUrl ? ': ' + productUrl : '.')]),
+  ];
+  const pinTitles = [
+    truncNoWord(title, 60),
+    truncNoWord('New: ' + title, 60),
+    truncNoWord(title + ' — ' + capFirst(adj) + ' ' + typeWord, 60),
+    truncNoWord(title + ' for ' + scene, 60),
+  ];
+  const pinDescs = [
+    truncNoWord(joinSentences([title + '.', capFirst(adj) + ' ' + typeWord + ' made for ' + scene + '.', materialSentence, priceText ? 'It is ' + priceText + '.' : '']), 200),
+    truncNoWord(joinSentences(['New in: ' + title + ' — ' + adj + ' ' + typeWord + ' for ' + scene + '.', priceText ? 'It is ' + priceText + '.' : '']), 200),
+    appendKeepingTail(joinSentences([title + '.', materialSentence, 'Made for ' + scene + '.']), urlPart, 200),
+  ];
+  const xPosts = [
+    appendKeepingTail(title + ' — ' + adj + ' ' + typeWord + ' for ' + scene + '.', productUrl, 280),
+    appendKeepingTail('New: ' + title + (material ? ' (' + truncNoWord(material, 60) + ')' : '') + '.', productUrl, 280),
+    appendKeepingTail(title + ' is here' + (priceText ? ' — ' + priceText : '') + '.', productUrl, 280),
+    appendKeepingTail(title + '. ' + capFirst(adj) + ' ' + typeWord + ' made for ' + scene + '.', productUrl, 280),
+  ];
+  const subjects = [
+    truncNoWord('New: ' + title, 60),
+    truncNoWord(title + ' is here', 60),
+    truncNoWord('Meet ' + title, 60),
+    truncNoWord('New in: ' + title + (priceText ? ' — ' + priceText : ''), 60),
+    truncNoWord(title + ' for ' + scene, 60),
+  ];
+  const bodies = [
+    joinSentences(['Hi, meet ' + title + '.', capFirst(adj) + ' ' + typeWord + ' made for ' + scene + '.', materialSentence, priceText ? 'It is ' + priceText + '.' : '', productUrl ? 'Shop here: ' + productUrl : '']),
+    joinSentences(['Our newest arrival is ' + title + '.', capFirst(adj) + ' ' + typeWord + ' for ' + scene + '.', materialSentence, priceText ? 'Yours for ' + priceText + (productUrl ? ': ' + productUrl : '.') : (productUrl ? 'Shop here: ' + productUrl : '')]),
+    joinSentences([title + ' is here.', materialSentence, capFirst(adj) + ' ' + typeWord + ', made for ' + scene + '.', priceText ? 'Get it for ' + priceText + (productUrl ? ' here: ' + productUrl : '.') : (productUrl ? 'Shop here: ' + productUrl : '')]),
+  ];
+  const pack = {
+    instagram_caption: ig[pickByHash(rotKey + ':ig', ig.length)],
+    instagram_hashtags: hashtags,
+    pinterest_title: pinTitles[pickByHash(rotKey + ':pinT', pinTitles.length)],
+    pinterest_description: pinDescs[pickByHash(rotKey + ':pinD', pinDescs.length)],
+    x_post: xPosts[pickByHash(rotKey + ':x', xPosts.length)],
+    email_subject: subjects[pickByHash(rotKey + ':subj', subjects.length)],
+    email_body: bodies[pickByHash(rotKey + ':body', bodies.length)],
+  };
+  return { product_id: facts.product_id, product_title: facts.product_title, price: facts.price, owner_email: facts.owner_email, pack, x_post_chars: pack.x_post.length, parse_error: false, parse_error_message: '', fallback_used: true, fallback_reason: fallbackReasonOf(input) };
+}
+
+// Code - Parse Target List, verbatim logic. The Claude Draft Target
+// List node runs in BOTH provider modes in the source (it is not
+// behind the provider switch), so the cloud attempts it whenever an
+// Anthropic key exists; any failure degrades to an empty list with
+// target_list_error set, never blocking the pack.
+async function draftTargetList(env, facts) {
+  let item = null;
+  let callError = '';
+  try {
+    item = await callClaudeRaw(env, {
+      model: env.HANDSOFF_CLAUDE_MODEL || 'claude-opus-5-5',
+      system: TARGET_LIST_SYSTEM_PROMPT,
+      user: `Product title: ${facts.product_title}\nProduct type: ${facts.product_type}\nVendor: ${facts.vendor}\nPrice (USD): ${facts.price}\nMaterial / tag facts: ${facts.material_facts}\nProduct URL: ${facts.product_url}`,
+      schema: TARGET_LIST_SCHEMA_CLAUDE,
+      maxTokens: 1024,
+    });
+  } catch (e) {
+    callError = String(e?.message ?? e);
+  }
+  let raw = '';
+  if (item && Array.isArray(item.content)) {
+    const textBlock = item.content.find((b) => b && b.type === 'text');
+    raw = (textBlock && textBlock.text) || '';
+  }
+  raw = raw.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
+  let parsed = null;
+  let target_list_error = '';
+  try { parsed = JSON.parse(raw); } catch (e) { target_list_error = 'target list JSON parse failed: ' + (callError || e.message || 'invalid JSON'); }
+  let targets = [];
+  if (parsed && Array.isArray(parsed.targets)) {
+    targets = parsed.targets.filter((t) => t && typeof t.name === 'string' && t.name.trim() && typeof t.channel === 'string' && t.channel.trim()).slice(0, 10).map((t) => ({ name: t.name.trim(), channel: t.channel.trim(), why: typeof t.why === 'string' ? t.why.trim() : '', contact: '', contact_status: 'needs verification' }));
+  }
+  if (!target_list_error && !parsed) target_list_error = 'target list reply was empty or not an object.';
+  const lines = targets.map((t, i) => (i + 1) + '. ' + t.name + ' (' + t.channel + ') — ' + t.why);
+  const target_list_text = targets.length ? ('Candidate outreach targets (owner to verify — do NOT contact yet):\n' + lines.join('\n')) : 'No candidate targets drafted.';
+  const target_list_log = targets.map((t) => t.name + ' [' + t.channel + ']').join('; ');
+  return { targets, target_list: targets, target_list_error, target_list_text, target_list_log };
+}
+
+function promoEmailBody(p) {
+  return 'Promo pack for: ' + p.product_title + ' ($' + p.price + ')\n' + p.discount_text + '\n' + p.qr_text + '\n\n--- INSTAGRAM ---\n' + p.pack.instagram_caption + '\n' + p.pack.instagram_hashtags.join(' ') + '\n\n--- PINTEREST ---\nTitle: ' + p.pack.pinterest_title + '\n' + p.pack.pinterest_description + '\n\n--- X ---\n' + p.pack.x_post + '\n\n--- EMAIL ---\nSubject: ' + p.pack.email_subject + '\n' + p.pack.email_body + '\n\n--- TARGET LIST ---\n' + p.target_list_text + '\n(Confirm every contact before ANY outreach — do not email these people yet. Nothing is sent automatically.)';
+}
+
+async function executeProductPromo(env, shop, product, state) {
+  const facts = { ...promoFacts(shop, product), owner_email: notifyEmailOf(state) };
+  if (!facts.price || !(parseFloat(facts.price) > 0)) {
+    return { executed: false, reason: 'no-price' };
+  }
+  if (!facts.owner_email) return { executed: false, reason: 'no-notify-email' };
+  const now = Date.now();
+  let packItem = await aiOrTemplate(
+    env,
+    state,
+    {
+      claude: { model: 'claude-opus-5-5', system: PROMO_SYSTEM_PROMPT, user: promoUserText(facts), schema: PACK_SCHEMA_CLAUDE, maxTokens: 1024 },
+      gemini: { model: env.HANDSOFF_GEMINI_MODEL || 'gemini-4-carbon', system: PROMO_SYSTEM_PROMPT, user: promoUserText(facts), schema: PACK_SCHEMA_GEMINI, maxTokens: 8192 },
+    },
+    (item) => parsePromoPack(item, facts),
+    (input) => buildPromoPackFromTemplate(input, facts, templateCategoryKey(state.setup.category), now),
+  );
+  // Workflow I's "Alert AI Failed" node is dead in the source JSON —
+  // not sent, as in the original.
+  packItem = { ...packItem, ...(await draftTargetList(env, facts)) };
+  const { rows, ok } = await readSentLogSafe(env, shop, 'I');
+  const cap = computeOutreachCap(rows, ok, now);
+  const capped = { ...packItem, ...cap };
+  if (!cap.cap_ok) {
+    await alertOwner(env, state, 'Workflow I — promo send paused (outreach cap).', 'Workflow I — promo send paused.\n' + (cap.cap_error === 'lookup_failed' ? 'The Sheets log could not be read, so today\'s sent count is unknown (fail-closed: nothing was sent). Check the Google Sheets credential and the Promo Pack tab, then re-run.' : ('Daily outreach cap reached: ' + cap.sent_today + ' of ' + cap.outreach_daily_cap + ' promo emails were already sent today, so this promo was NOT sent. Raise the cap in the Set - Outreach Config node, or wait until tomorrow.')) + '\nProduct: ' + facts.product_title + '.');
+    return { executed: false, reason: 'cap', capError: cap.cap_error };
+  }
+  const disc = await ensureDiscountCode(env, shop, { code: facts.discount_code, percent: facts.discount_percent, days: facts.discount_days, title: 'New product launch — ' + facts.product_title });
+  let qrFetch = null;
+  if (disc.ready) {
+    const discount_url = 'https://' + shop + '/discount/' + encodeURIComponent(facts.discount_code);
+    qrFetch = await fetchDiscountQr('https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=' + encodeURIComponent(discount_url));
+  } else {
+    await alertOwner(env, state, 'Workflow I — discount code failed (promo sent without a code).', `Workflow I — discount code failed.\nError: ${disc.errorText}\nProduct: ${facts.product_title}.\nThe promo will still be sent WITHOUT a discount code.`);
+  }
+  const full = buildDiscountQrFields({ base: capped, discountCode: facts.discount_code, discountPercent: facts.discount_percent, discountDays: facts.discount_days, storeDomain: shop, qrFetch });
+  const sent = await sendMail(env, { to: facts.owner_email, subject: full.pack.email_subject, text: promoEmailBody(full) });
+  if (!sent.ok) {
+    await alertOwner(env, state, 'Workflow I — Gmail Send Promo Email failed.', `Workflow I — Gmail Send Promo Email failed.\nThe promo pack was ready but the send returned no message ID.\nProduct: ${facts.product_title}.\nCheck the Gmail credential and the owner address in the Set Promo Facts node, then re-run.`);
+    return { executed: false, reason: sent.reason || 'send-failed' };
+  }
+  await appendSentLog(env, shop, 'I', { timestamp: new Date(now).toISOString(), product_id: facts.product_id, product_title: facts.product_title, email_sent: 'true' });
+  await alertOwner(env, state, 'Promo pack ready', `Promo pack ready: ${facts.product_title} ($${facts.price}).\nInstagram + Pinterest + X + email drafts are in your inbox. Nothing was auto-posted — copy each draft into the platform.`);
+  return { executed: true };
+}
+
+// ---------------------------------------------------------------------
+// Workflow K — Weekly Acquisition Loop
+// ---------------------------------------------------------------------
+
+const ACQUISITION_SYSTEM_PROMPT = `PROMPT v1.0 — Weekly Acquisition Pack
+
+You write the weekly acquisition pack for one featured menswear product for a Shopify store. Plain English, no hype, no emojis. Use ONLY the facts given — never invent fabric, fit, care, a price, or a discount. The discount code and the three tracked links are given to you; use them exactly as written, never shorten or rewrite a link.
+
+Three pieces, plus the email draft for the seller's customer list: (1) Instagram caption: 2-3 short sentences + a call to action, name the discount code, no more than 5 hashtags, hashtags as a separate array. (2) Pinterest title (max 60 chars) + description (max 200 chars), name the discount code. (3) X post: the words before the link at most 100 characters, product name + one fact, then a space, then the full X link exactly as given. The whole X post including the link must fit 280 characters. (4) Email subject (max 60 chars) + email body (3-5 sentences, plain text).
+
+Also suggest a target list: up to 10 candidate outreach targets for this product (menswear creators, bloggers, local shops, coaches or communities that fit the product category). Each target: {name, channel, why, contact}. NEVER invent contact details — always leave contact as an empty string. The owner verifies every contact before any outreach happens; nothing is ever sent automatically.
+
+Return ONLY a JSON object with exactly these keys: {"instagram_caption": string, "instagram_hashtags": [strings, at most 5], "pinterest_title": string, "pinterest_description": string, "x_post": string (max 280 chars, must contain the X link), "email_subject": string, "email_body": string, "target_list": [{"name": string, "channel": string, "why": string, "contact": string (always "")}]}.`;
+
+const ACQUISITION_SCHEMA_CLAUDE = {
+  type: 'object',
+  properties: {
+    ...PACK_SCHEMA_CLAUDE.properties,
+    target_list: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: { name: { type: 'string' }, channel: { type: 'string' }, why: { type: 'string' }, contact: { type: 'string' } },
+        required: ['name', 'channel', 'why', 'contact'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: [...PACK_SCHEMA_CLAUDE.required, 'target_list'],
+  additionalProperties: false,
+};
+const ACQUISITION_SCHEMA_GEMINI = {
+  type: 'OBJECT',
+  properties: {
+    ...PACK_SCHEMA_GEMINI.properties,
+    target_list: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: { name: { type: 'STRING' }, channel: { type: 'STRING' }, why: { type: 'STRING' }, contact: { type: 'STRING' } },
+        propertyOrdering: ['name', 'channel', 'why', 'contact'],
+        required: ['name', 'channel', 'why', 'contact'],
+      },
+    },
+  },
+  propertyOrdering: ['instagram_caption', 'instagram_hashtags', 'pinterest_title', 'pinterest_description', 'x_post', 'email_subject', 'email_body', 'target_list'],
+  required: [...PACK_SCHEMA_GEMINI.required, 'target_list'],
+};
+
+function acquisitionFacts(state) {
+  return {
+    featured_product_id: seamStr(state, 'featuredProductId', '15527664091443'),
+    discount_code: seamStr(state, 'discountCode', 'WELCOME10'),
+    discount_percent: seamNum(state, 'discountPercent', NaN),
+    discount_days: seamNum(state, 'discountDays', 7),
+    campaign: 'weekly-feature',
+    owner_email: notifyEmailOf(state),
+  };
+}
+
+function acquisitionUserText(shop, product, acq) {
+  const price = (product.variants && product.variants[0]) ? product.variants[0].price : '';
+  const base = 'https://' + shop + '/products/' + product.handle;
+  const utm = (s) => base + '?utm_source=' + s + '&utm_medium=social&utm_campaign=weekly-feature&discount=' + acq.discount_code;
+  return `Product title: ${product.title}\nProduct type: ${product.product_type}\nVendor: ${product.vendor}\nPrice (USD): ${price}\nFabric / tag facts: ${product.tags || ''}\nPhoto URL: ${(product.images && product.images[0]) ? product.images[0].src : ''}\nDiscount code: ${acq.discount_code} (${acq.discount_percent}% off, ${acq.discount_days} days)\nInstagram link: ${utm('instagram')}\nPinterest link: ${utm('pinterest')}\nX link: ${utm('x')}`;
+}
+
+// Parse Weekly Pack, verbatim validation (incl. the discount-code and
+// tracked-link checks and the tolerant target_list handling).
+function parseWeeklyPack(item, acq, product, shop) {
+  const { parsed, parse_error, parse_error_message } = parseAiJson(item);
+  const discount_code = acq.discount_code;
+  let pack = null;
+  let err = parse_error;
+  let errMsg = parse_error_message;
+  if (!err) {
+    const keys = ['instagram_caption', 'instagram_hashtags', 'pinterest_title', 'pinterest_description', 'x_post', 'email_subject', 'email_body'];
+    if (typeof parsed !== 'object' || parsed === null || keys.some((k) => parsed[k] === undefined)) {
+      err = true; errMsg = 'AI reply JSON is missing one of instagram_caption, instagram_hashtags, pinterest_title, pinterest_description, x_post, email_subject, email_body.';
+    } else if (!Array.isArray(parsed.instagram_hashtags) || parsed.instagram_hashtags.length > 5) {
+      err = true; errMsg = 'AI reply has more than 5 Instagram hashtags.';
+    } else if (typeof parsed.pinterest_title !== 'string' || parsed.pinterest_title.length > 60) {
+      err = true; errMsg = 'AI Pinterest title is over 60 characters (' + (parsed.pinterest_title || '').length + ').';
+    } else if (typeof parsed.x_post !== 'string' || parsed.x_post.length > 280) {
+      err = true; errMsg = 'AI X post is over 280 characters (' + (parsed.x_post || '').length + ').';
+    } else if (typeof parsed.x_post !== 'string' || parsed.x_post.indexOf('utm_source=x') === -1) {
+      err = true; errMsg = 'AI X post does not contain the tracked X link (utm_source=x).';
+    } else if (typeof parsed.instagram_caption !== 'string' || parsed.instagram_caption.indexOf(discount_code) === -1) {
+      err = true; errMsg = 'AI Instagram caption does not name the discount code ' + discount_code + '.';
+    } else if (typeof parsed.pinterest_description !== 'string' || parsed.pinterest_description.indexOf(discount_code) === -1) {
+      err = true; errMsg = 'AI Pinterest description does not name the discount code ' + discount_code + '.';
+    } else {
+      pack = parsed;
+    }
+  }
+  let target_list = [];
+  let target_list_error = '';
+  if (!err && parsed && Array.isArray(parsed.target_list)) {
+    target_list = parsed.target_list.filter((t) => t && typeof t.name === 'string' && t.name.trim() && typeof t.channel === 'string' && t.channel.trim()).slice(0, 10).map((t) => ({ name: t.name.trim(), channel: t.channel.trim(), why: typeof t.why === 'string' ? t.why.trim() : '', contact: '', contact_status: 'needs verification' }));
+  } else if (!err) {
+    target_list_error = 'target list missing from AI reply (optional — pack still valid).';
+  }
+  const target_list_log = target_list.map((t) => t.name + ' [' + t.channel + ']').join('; ');
+  const target_list_text = target_list.length ? ('Candidate outreach targets (owner to verify — do NOT contact yet):\n' + target_list.map((t, i) => (i + 1) + '. ' + t.name + ' (' + t.channel + ') — ' + t.why).join('\n')) : 'No candidate targets drafted.';
+  const base_url = 'https://' + shop + '/products/' + product.handle;
+  const utm = function (source) { return base_url + '?utm_source=' + source + '&utm_medium=social&utm_campaign=weekly-feature&discount=' + discount_code; };
+  return { product_id: acq.featured_product_id, product_title: product.title, price: (product.variants && product.variants[0]) ? product.variants[0].price : '', owner_email: acq.owner_email, discount_code, discount_percent: acq.discount_percent, discount_days: acq.discount_days, utm_instagram: utm('instagram'), utm_pinterest: utm('pinterest'), utm_x: utm('x'), pack, x_post_chars: pack ? pack.x_post.length : 0, parse_error: err, parse_error_message: errMsg, target_list, target_list_error, target_list_log, target_list_text };
+}
+
+// Build Weekly Pack From Template (workflow K), verbatim logic.
+function buildWeeklyPackFromTemplate(input, acq, product, shop, categoryKey, now) {
+  const bank = PACK_WORD_BANK[categoryKey] || PACK_WORD_BANK.generic;
+  const title = (product.title || '').trim();
+  const productType = (product.product_type || '').trim();
+  const price = ((product.variants && product.variants[0]) ? product.variants[0].price : '') || '';
+  const tagsRaw = product.tags || '';
+  const material = (Array.isArray(tagsRaw) ? tagsRaw.join(', ') : String(tagsRaw)).trim();
+  const handle = (product.handle || '').trim();
+  const code = (acq.discount_code || '').trim();
+  const percent = acq.discount_percent;
+  const days = acq.discount_days;
+  const hasDiscount = !!code && !code.startsWith('__') && /^\d+$/.test(String(percent)) && /^\d+$/.test(String(days));
+  const discountSentence = hasDiscount ? 'Use code ' + code + ' for ' + percent + '% off — valid ' + days + ' days.' : '';
+  const baseUrl = 'https://' + shop + '/products/' + handle;
+  const utm = function (source) { return baseUrl + '?utm_source=' + source + '&utm_medium=social&utm_campaign=weekly-feature&discount=' + code; };
+  const utmInstagram = utm('instagram');
+  const utmPinterest = utm('pinterest');
+  const utmX = utm('x');
+  const weekKey = isoWeekKey(now);
+  const rotKey = (acq.featured_product_id || title) + '|' + weekKey;
+  const { adj, scene, typeWord, hashtags } = packRotParts(bank, rotKey, productType);
+  const materialSentence = material ? 'Made with ' + truncNoWord(material, 80) + '.' : '';
+  const priceText = price ? '$' + price : '';
+  const igBase = [
+    joinSentences([title + ' is new.', capFirst(adj) + ' ' + typeWord + ' for ' + scene + '.', priceText ? 'It is ' + priceText + '.' : '']),
+    joinSentences(['New in: ' + title + '.', capFirst(adj) + ' and made for ' + scene + '.']),
+    joinSentences([title + ' — ' + adj + ' ' + typeWord + ' for ' + scene + '.', priceText ? 'It is ' + priceText + '.' : '']),
+    joinSentences(['Meet ' + title + '.', materialSentence, 'Made for ' + scene + '.']),
+    joinSentences([title + ' is here — ' + adj + ' ' + typeWord + (priceText ? ', ' + priceText : '') + '.', 'Made for ' + scene + '.']),
+  ];
+  const ig = igBase.map(function (b) { return joinSentences([b, discountSentence]) + ' ' + utmInstagram; });
+  const pinTitles = [
+    truncNoWord(title, 60),
+    truncNoWord('New: ' + title, 60),
+    truncNoWord(title + ' — ' + capFirst(adj) + ' ' + typeWord, 60),
+    truncNoWord(title + ' for ' + scene, 60),
+  ];
+  const pinDescBase = [
+    joinSentences([title + '.', capFirst(adj) + ' ' + typeWord + ' made for ' + scene + '.', materialSentence, priceText ? 'It is ' + priceText + '.' : '']),
+    joinSentences(['New in: ' + title + ' — ' + adj + ' ' + typeWord + ' for ' + scene + '.', priceText ? 'It is ' + priceText + '.' : '']),
+    joinSentences([title + '.', materialSentence, 'Made for ' + scene + '.']),
+  ];
+  const pinDescs = pinDescBase.map(function (b) { return appendKeepingTail(b, discountSentence, 200); });
+  const xFacts = [
+    adj + ' ' + typeWord + ' for ' + scene,
+    material ? truncNoWord(material, 40) : '',
+    priceText ? priceText : '',
+    'New this week',
+  ];
+  function xPre(variant) {
+    const fact = xFacts[variant % xFacts.length];
+    let parts = [title, fact, discountSentence].filter(function (p) { return p && String(p).trim(); });
+    let pre = parts.join(' ');
+    if (pre.length > 100) {
+      const short = fact ? String(fact).split(' ')[0] : '';
+      parts = [title, short, discountSentence].filter(function (p) { return p && String(p).trim(); });
+      pre = parts.join(' ');
+    }
+    if (pre.length > 100) {
+      parts = [title, discountSentence].filter(function (p) { return p && String(p).trim(); });
+      pre = parts.join(' ');
+    }
+    if (pre.length > 100) {
+      const keep = discountSentence ? discountSentence.length : 0;
+      pre = truncNoWord(title, Math.max(0, 100 - keep - 1)) + (discountSentence ? ' ' + discountSentence : '');
+    }
+    return pre;
+  }
+  const xPosts = [0, 1, 2, 3].map(function (v) { return xPre(v) + ' ' + utmX; });
+  const subjectHead = hasDiscount ? percent + '% off with code ' + code : '';
+  const subjects = [
+    truncNoWord('New: ' + title, 60),
+    truncNoWord(title + ' is here', 60),
+    truncNoWord('Meet ' + title, 60),
+    hasDiscount ? appendKeepingTail(subjectHead, title, 60) : truncNoWord('New in: ' + title + (priceText ? ' — ' + priceText : ''), 60),
+    truncNoWord(title + ' for ' + scene, 60),
+  ];
+  const priceOrDiscount = hasDiscount ? discountSentence : (priceText ? 'It is ' + priceText + '.' : '');
+  const bodies = [
+    joinSentences(['Hi, meet ' + title + '.', capFirst(adj) + ' ' + typeWord + ' made for ' + scene + '.', materialSentence, priceOrDiscount, 'Shop here: ' + utmInstagram]),
+    joinSentences(['Our newest arrival is ' + title + '.', capFirst(adj) + ' ' + typeWord + ' for ' + scene + '.', materialSentence, priceOrDiscount, 'Shop here: ' + utmInstagram]),
+    joinSentences([title + ' is here.', materialSentence, capFirst(adj) + ' ' + typeWord + ', made for ' + scene + '.', priceOrDiscount, 'Shop here: ' + utmInstagram]),
+  ];
+  const pack = {
+    instagram_caption: ig[pickByHash(rotKey + ':ig', ig.length)],
+    instagram_hashtags: hashtags,
+    pinterest_title: pinTitles[pickByHash(rotKey + ':pinT', pinTitles.length)],
+    pinterest_description: pinDescs[pickByHash(rotKey + ':pinD', pinDescs.length)],
+    x_post: xPosts[pickByHash(rotKey + ':x', xPosts.length)],
+    email_subject: subjects[pickByHash(rotKey + ':subj', subjects.length)],
+    email_body: bodies[pickByHash(rotKey + ':body', bodies.length)],
+  };
+  return { product_id: acq.featured_product_id, product_title: product.title, price, owner_email: acq.owner_email, discount_code: code, discount_percent: percent, discount_days: days, utm_instagram: utmInstagram, utm_pinterest: utmPinterest, utm_x: utmX, pack, x_post_chars: pack.x_post.length, parse_error: false, parse_error_message: '', target_list: [], target_list_error: '', target_list_log: '', target_list_text: 'None drafted (template mode — no AI target list)', fallback_used: true, fallback_reason: fallbackReasonOf(input) };
+}
+
+function weeklyPackEmailBody(p) {
+  return 'Weekly acquisition pack for: ' + p.product_title + ' ($' + p.price + ')\n' + p.discount_text + '\n' + p.qr_text + '\n\n--- INSTAGRAM ---\n' + p.pack.instagram_caption + '\n' + p.pack.instagram_hashtags.join(' ') + '\nLink: ' + p.utm_instagram + '\n\n--- PINTEREST ---\nTitle: ' + p.pack.pinterest_title + '\n' + p.pack.pinterest_description + '\nLink: ' + p.utm_pinterest + '\n\n--- X ---\n' + p.pack.x_post + '\n\n--- EMAIL (for your list) ---\nSubject: ' + p.pack.email_subject + '\n' + p.pack.email_body + '\n\n--- TARGET LIST ---\n' + p.target_list_text + '\n(Confirm every contact before ANY outreach — do not email these people yet. Nothing is sent automatically.)\n\n--- LINKS ---\nInstagram: ' + p.utm_instagram + '\nPinterest: ' + p.utm_pinterest + '\nX: ' + p.utm_x;
+}
+
+async function executeWeeklyAcquisition(env, shop, state, now) {
+  const acq = acquisitionFacts(state);
+  if (!acq.owner_email) return { executed: false, reason: 'no-notify-email' };
+  const got = await shopifyRest(env, shop, `/admin/api/${ADMIN_API_VERSION}/products/${acq.featured_product_id}.json`);
+  const product = got.json && got.json.product;
+  const found = !!product && !!product.id && !!product.variants && product.variants.length > 0 && parseFloat(product.variants[0].price) > 0;
+  if (!found) return { executed: false, reason: 'featured-product-not-found' };
+  const packItem = await aiOrTemplate(
+    env,
+    state,
+    {
+      claude: { model: 'claude-opus-5-5', system: ACQUISITION_SYSTEM_PROMPT, user: acquisitionUserText(shop, product, acq), schema: ACQUISITION_SCHEMA_CLAUDE, maxTokens: 1024 },
+      gemini: { model: env.HANDSOFF_GEMINI_MODEL || 'gemini-4-carbon', system: ACQUISITION_SYSTEM_PROMPT, user: acquisitionUserText(shop, product, acq), schema: ACQUISITION_SCHEMA_GEMINI, maxTokens: 8192 },
+    },
+    (item) => parseWeeklyPack(item, acq, product, shop),
+    (input) => buildWeeklyPackFromTemplate(input, acq, product, shop, templateCategoryKey(state.setup.category), now),
+  );
+  // Workflow K's "Alert AI Failed" node is dead in the source JSON —
+  // not sent, as in the original.
+  const { rows, ok } = await readSentLogSafe(env, shop, 'K');
+  const cap = computeOutreachCap(rows, ok, now);
+  const capped = { ...packItem, ...cap };
+  if (!cap.cap_ok) {
+    await alertOwner(env, state, 'Workflow K — weekly pack send paused (outreach cap).', 'Workflow K — weekly pack send paused.\n' + (cap.cap_error === 'lookup_failed' ? 'The Sheets log could not be read, so today\'s sent count is unknown (fail-closed: nothing was sent). Check the Google Sheets credential and the Acquisition Loop tab, then re-run.' : ('Daily outreach cap reached: ' + cap.sent_today + ' of ' + cap.outreach_daily_cap + ' acquisition emails were already sent today, so this weekly pack was NOT sent. Raise the cap in the Set - Outreach Config node, or wait until tomorrow.')) + '\nProduct: ' + (product.title || '') + '.');
+    return { executed: false, reason: 'cap', capError: cap.cap_error };
+  }
+  // Discount gate. Unlike workflow I, a failed discount BLOCKS the
+  // pack in K. When the buyer discount settings are incomplete (the
+  // wizard refuses to install K without a percent), the gate fails
+  // closed with the workflow's own alert instead of creating a code
+  // from placeholder values.
+  let disc = null;
+  if (Number.isFinite(acq.discount_percent) && acq.discount_code && !acq.discount_code.startsWith('__')) {
+    disc = await ensureDiscountCode(env, shop, { code: acq.discount_code, percent: acq.discount_percent, days: acq.discount_days, title: 'Weekly feature — ' + product.title });
+  }
+  if (!disc || !disc.ready) {
+    await alertOwner(env, state, 'Workflow K — Discount Code failed.', `Workflow K — Discount Code create/renew failed.\nError: ${disc ? disc.errorText : 'Discount settings incomplete (code/percent/days not configured).'}\nProduct: ${product.title || ''}.\nNo usable discount code, so no pack was emailed.`);
+    return { executed: false, reason: 'discount-failed' };
+  }
+  const discount_url = 'https://' + shop + '/discount/' + encodeURIComponent(acq.discount_code);
+  const qrFetch = await fetchDiscountQr('https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=' + encodeURIComponent(discount_url));
+  const full = buildDiscountQrFields({ base: capped, discountCode: acq.discount_code, discountPercent: acq.discount_percent, discountDays: acq.discount_days, storeDomain: shop, qrFetch });
+  const sent = await sendMail(env, { to: acq.owner_email, subject: full.pack.email_subject, text: weeklyPackEmailBody(full) });
+  if (!sent.ok) {
+    await alertOwner(env, state, 'Workflow K — Gmail Send Weekly Pack failed.', `Workflow K — Gmail Send Weekly Pack failed.\nThe pack and the discount code were ready but the send returned no message ID.\nProduct: ${product.title || ''}.\nCheck the Gmail credential and the owner address in the Set Acquisition Facts node, then re-run.`);
+    return { executed: false, reason: sent.reason || 'send-failed' };
+  }
+  await appendSentLog(env, shop, 'K', { timestamp: new Date(now).toISOString(), product_id: acq.featured_product_id, product_title: product.title, email_sent: 'true' });
+  await alertOwner(env, state, 'Weekly acquisition pack ready', `Weekly acquisition pack ready: ${packItem.product_title} ($${packItem.price}).\nCode ${acq.discount_code} (${acq.discount_percent}% off, ${acq.discount_days} days). Drafts only — copy each draft into the platform.`);
+  return { executed: true };
+}
+
+// ---------------------------------------------------------------------
+// Workflow B — Product Photo Listing Pack
+//
+// The workflow's trigger is an n8n webhook (POST /webhook/listing-b)
+// whose only caller is the desktop wizard. The cloud equivalent is
+// POST /api/app/listing-ingest behind the app's session token. The
+// payload contract, the staged-upload -> fileCreate -> productSet ->
+// read-back-verify chain, and the success/failure response bodies are
+// the workflow's own. On failure the workflow also emails "Alert -
+// Listing Failed" (wired in the source) — sent via sendMail() to the
+// shop's notification address. The 5-second media-settle wait is kept
+// verbatim; see the stage-2 report for the Netlify time-budget note.
+// ---------------------------------------------------------------------
+
+const PRICE_SYSTEM_PROMPT = `PROMPT v1.0 — AI Price From Research
+
+You set the selling price for one Shopify product. Price ONLY from the research table and the folder price given below — never invent competitor data and never use a price from outside the given data.
+
+Rules:
+- If the research status is 待核 (no usable research), return the folder price when one is given. When there is no folder price either, return price 0 and explain in deviation_reason that no price can be set.
+- Keep price inside the research range [price_min, price_max] unless there is a real reason to go outside it; when you do, write that reason in deviation_reason in one sentence.
+- When a folder price is given and your price differs from it, write the reason in deviation_reason in one sentence.
+- compare_at_price is the pre-discount price (higher than price) or null when there is no discount.
+
+Return ONLY a JSON object with exactly these keys: {"price": number, "compare_at_price": number or null, "deviation_reason": string}. deviation_reason must be a non-empty one-sentence reason whenever price is outside the research range or differs from the folder price; otherwise it must be an empty string.`;
+
+const PRICE_SCHEMA_CLAUDE = {
+  type: 'object',
+  properties: { price: { type: 'number' }, compare_at_price: { type: ['number', 'null'] }, deviation_reason: { type: 'string' } },
+  required: ['price', 'compare_at_price', 'deviation_reason'],
+  additionalProperties: false,
+};
+const PRICE_SCHEMA_GEMINI = {
+  type: 'OBJECT',
+  properties: { price: { type: 'NUMBER' }, compare_at_price: { type: 'NUMBER', nullable: true }, deviation_reason: { type: 'STRING' } },
+  propertyOrdering: ['price', 'compare_at_price', 'deviation_reason'],
+  required: ['price', 'compare_at_price', 'deviation_reason'],
+};
+
+// Code - Validate Payload, verbatim logic.
+function validateListingPayload(body) {
+  let ok = true;
+  let failure_reason = '';
+  const fail = (msg) => { ok = false; failure_reason = msg; };
+  const title = typeof body.title === 'string' ? body.title.trim() : '';
+  if (!title) fail('title 缺失或为空');
+  const scenario = typeof body.scenario === 'string' ? body.scenario.trim() : '';
+  if (ok && !scenario) fail('scenario 缺失或为空');
+  if (ok && scenario.length > 200) fail('scenario 最多 200 字，本次 ' + scenario.length + ' 字');
+  const price = (body.price === undefined || body.price === null) ? null : body.price;
+  if (ok && price !== null && (typeof price !== 'number' || !(price > 0))) fail('price 必须是大于 0 的数字');
+  const competitors = (body.competitors === undefined || body.competitors === null) ? [] : body.competitors;
+  if (ok && (!Array.isArray(competitors) || competitors.length > 3 || competitors.some((c) => typeof c !== 'string' || !c.trim()))) fail('competitors 必须是不超过 3 个的字符串数组');
+  const tags = body.tags;
+  if (ok && (!Array.isArray(tags) || tags.length === 0 || tags.some((t) => typeof t !== 'string' || !t.trim()))) fail('tags 必须是非空字符串数组');
+  const images = body.images;
+  if (ok && (!Array.isArray(images) || images.length === 0)) fail('images 必须是非空数组（至少 1 张图）');
+  if (ok && images.length > 12) fail('图片最多 12 张，本次 ' + images.length + ' 张');
+  if (ok) {
+    for (let i = 0; i < images.length; i++) {
+      const im = images[i];
+      if (!im || typeof im.filename !== 'string' || !im.filename.trim()) { fail('第 ' + (i + 1) + ' 张图缺 filename'); break; }
+      if (typeof im.data !== 'string' || !im.data) { fail('第 ' + (i + 1) + ' 张图缺 base64 数据'); break; }
+      if (typeof im.contentType !== 'string' || !im.contentType.startsWith('image/')) { fail('第 ' + (i + 1) + ' 张图 contentType 必须是 image/*'); break; }
+      if (!/^[A-Za-z0-9+/=_-]+$/.test(im.data.replace(/\s/g, ''))) { fail('第 ' + (i + 1) + ' 张图 base64 格式不对'); break; }
+    }
+  }
+  const d = body.description, f = body.material;
+  if (ok && d !== undefined && d !== null && typeof d !== 'string') fail('description 必须是字符串');
+  if (ok && f !== undefined && f !== null && typeof f !== 'string') fail('material 必须是字符串');
+  const desc = (typeof d === 'string' && d.trim()) ? d.trim() : null;
+  const fab = (typeof f === 'string' && f.trim()) ? f.trim() : null;
+  const batchId = (typeof body.batch_id === 'string' && body.batch_id.trim()) ? body.batch_id.trim() : null;
+  return {
+    ok, failure_reason, failure_stage: 'payload',
+    title, scenario, price, competitors, tags, image_count: Array.isArray(images) ? images.length : 0, batch_id: batchId,
+    desc, fab, images: Array.isArray(images) ? images : [],
+  };
+}
+
+// Code - Research Competitors, verbatim logic ($helpers.httpRequest
+// becomes a plain fetch with the same 10s timeout).
+async function researchCompetitors(facts, validate) {
+  const title = String(validate.title || facts.title || '').trim();
+  const tags = Array.isArray(validate.tags) ? validate.tags : (Array.isArray(facts.tags) ? facts.tags : []);
+  const competitors = Array.isArray(facts.competitors) ? facts.competitors.slice(0, 3) : [];
+  const folderPrice = (typeof facts.price === 'number' && facts.price > 0) ? facts.price : null;
+  const STOPWORDS = new Set(['the', 'and', 'for', 'with', 'men', 'women', 'new', 'best', 'top']);
+  function keywordsOf(t, tg) {
+    const words = new Set();
+    const add = (s) => String(s || '').toLowerCase().split(/[^a-z0-9\u4e00-\u9fa5]+/).forEach((w) => {
+      if (w.length >= 2 && !STOPWORDS.has(w)) words.add(w);
+    });
+    add(t);
+    (tg || []).forEach((x) => add(String(x).replace(/^(sp:|sc:)/, '')));
+    return [...words];
+  }
+  const keywords = keywordsOf(title, tags);
+  const REF_ONLY = /(taobao\.com|tmall\.com|xianyu\.com|goofish\.com|1688\.com)/i;
+  function normaliseDomain(raw) {
+    return String(raw || '').trim().replace(/^https?:\/\//i, '').replace(/\/.*$/, '').trim();
+  }
+  const sources = [];
+  const matchedPrices = [];
+  const sellingPoints = [];
+  let fetchedOk = 0, fetchedFail = 0;
+  for (const rawDomain of competitors) {
+    const domain = normaliseDomain(rawDomain);
+    if (!domain) continue;
+    const url = 'https://' + domain + '/products.json?limit=250';
+    if (REF_ONLY.test(domain)) {
+      sources.push({ url, fetched: false, note: '参考口径（待核）' });
+      continue;
+    }
+    let data = null;
+    try {
+      const ctl = new AbortController();
+      const timer = setTimeout(() => ctl.abort(), 10000);
+      const res = await fetch(url, { signal: ctl.signal });
+      clearTimeout(timer);
+      data = await res.json();
+    } catch (e) {
+      fetchedFail++;
+      continue;
+    }
+    if (typeof data === 'string') {
+      try { data = JSON.parse(data); } catch (e) { data = null; }
+    }
+    fetchedOk++;
+    sources.push({ url, fetched: true });
+    const products = Array.isArray(data && data.products) ? data.products : [];
+    const kwRe = keywords.length
+      ? new RegExp(keywords.map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'gi')
+      : null;
+    for (const p of products) {
+      const hay = ((p.title || '') + ' ' + (Array.isArray(p.tags) ? p.tags.join(' ') : String(p.tags || ''))).toLowerCase();
+      if (!keywords.some((k) => hay.includes(k))) continue;
+      const variants = Array.isArray(p.variants) ? p.variants : [];
+      const pv = variants.length ? Number(variants[0].price) : NaN;
+      if (Number.isFinite(pv) && pv > 0) matchedPrices.push(pv);
+      if (sellingPoints.length < 5 && kwRe) {
+        const phrase = String(p.title || '').replace(kwRe, ' ').replace(/\s+/g, ' ').trim().slice(0, 60);
+        if (phrase) sellingPoints.push(phrase);
+      }
+    }
+  }
+  matchedPrices.sort((x, y) => x - y);
+  const price_min = matchedPrices.length ? matchedPrices[0] : null;
+  const price_max = matchedPrices.length ? matchedPrices[matchedPrices.length - 1] : null;
+  let price_anchor = null;
+  if (matchedPrices.length) {
+    const mid = Math.floor(matchedPrices.length / 2);
+    price_anchor = matchedPrices.length % 2
+      ? matchedPrices[mid]
+      : Number(((matchedPrices[mid - 1] + matchedPrices[mid]) / 2).toFixed(2));
+  }
+  let status = '待核';
+  if (fetchedOk > 0 && matchedPrices.length > 0 && fetchedFail === 0) status = 'ok';
+  else if (fetchedOk > 0) status = 'partial';
+  return {
+    status, price_min, price_max, price_anchor,
+    selling_points: sellingPoints, sources,
+    matched_count: matchedPrices.length, fetch_failed: fetchedFail,
+    title, tags, scenario: facts.scenario ?? null, folder_price: folderPrice,
+    image_count: validate.image_count ?? 0, batch_id: validate.batch_id ?? null,
+  };
+}
+
+// Code - Parse AI Price, verbatim logic.
+function parseAiPrice(item) {
+  const { raw, refused, refusal_message } = extractAiText(item);
+  let parsed = null;
+  let parse_error = false;
+  let parse_error_message = '';
+  if (refused) {
+    parse_error = true;
+    parse_error_message = refusal_message;
+  } else {
+    try { parsed = JSON.parse(raw); } catch (e) { parse_error = true; parse_error_message = 'AI reply was not valid JSON: ' + e.message; }
+  }
+  let ai_price = null, compare_at_price = null, deviation_reason = '';
+  if (!parse_error) {
+    if (typeof parsed !== 'object' || parsed === null || typeof parsed.price !== 'number') {
+      parse_error = true;
+      parse_error_message = 'AI reply JSON is missing price (number).';
+    } else {
+      ai_price = parsed.price;
+      compare_at_price = (parsed.compare_at_price === undefined || parsed.compare_at_price === null) ? null : parsed.compare_at_price;
+      if (compare_at_price !== null && typeof compare_at_price !== 'number') {
+        parse_error = true;
+        parse_error_message = 'AI reply compare_at_price must be a number or null.';
+        ai_price = null;
+        compare_at_price = null;
+      } else {
+        deviation_reason = typeof parsed.deviation_reason === 'string' ? parsed.deviation_reason.trim() : '';
+      }
+    }
+  }
+  const ai_provider = Array.isArray(item.content) ? 'claude' : (Array.isArray(item.candidates) ? 'gemini' : 'unknown');
+  return { ai_price, compare_at_price, deviation_reason, ai_provider, ai_available: !parse_error, parse_error, parse_error_message };
+}
+
+// Code - Apply AI Price, verbatim logic (rules (a)-(f) in the source).
+function applyAiPrice(research, facts, validate, input) {
+  const folderPrice = (typeof facts.price === 'number' && facts.price > 0) ? facts.price : null;
+  const researchStatus = research.status || '待核';
+  const priceMin = (typeof research.price_min === 'number') ? research.price_min : null;
+  const priceMax = (typeof research.price_max === 'number') ? research.price_max : null;
+  const ai = (input && input.ai_available === true && typeof input.ai_price === 'number') ? input : null;
+  const aiPrice = ai ? ai.ai_price : null;
+  const compareAt = ai ? (ai.compare_at_price ?? null) : null;
+  const deviationReason = ai ? String(ai.deviation_reason || '').trim() : '';
+  let ok = true;
+  let failure_reason = '';
+  const fail = (msg) => { ok = false; failure_reason = msg; };
+  let finalPrice = null;
+  if (ai) {
+    if (!(Number.isFinite(aiPrice) && aiPrice > 0)) fail('AI 定价无效：price 必须是大于 0 的数字');
+    else if (researchStatus === '待核' && folderPrice === null) fail('无调研数据、无法定价，请在文件夹名里填价格');
+    else if ((researchStatus === 'ok' || researchStatus === 'partial') && priceMin !== null && priceMax !== null && (aiPrice < priceMin || aiPrice > priceMax) && !deviationReason) fail('定价超出调研区间且无理由');
+    else if (folderPrice !== null && aiPrice !== folderPrice && !deviationReason) fail('AI 定价与文件夹价格不一致且无理由');
+    else finalPrice = aiPrice;
+  } else {
+    if (folderPrice !== null) finalPrice = folderPrice;
+    else if (researchStatus === '待核') fail('无调研数据、无法定价，请在文件夹名里填价格');
+    else fail('AI 定价失败且文件夹无价格，无法定价');
+  }
+  return {
+    ok, failure_reason, failure_stage: 'pricing',
+    title: validate.title, scenario: facts.scenario ?? null,
+    price: folderPrice, final_price: finalPrice, folder_price: folderPrice,
+    ai_price: aiPrice, compare_at_price: compareAt, deviation_reason: deviationReason,
+    research_status: researchStatus, price_min: priceMin, price_max: priceMax,
+    price_anchor: (typeof research.price_anchor === 'number') ? research.price_anchor : null,
+    tags: facts.tags, image_count: validate.image_count ?? 0, batch_id: validate.batch_id ?? null,
+    desc: validate.desc ?? null, fab: validate.fab ?? null,
+    images: Array.isArray(validate.images) ? validate.images : [],
+  };
+}
+
+const STAGED_UPLOADS_MUTATION = 'mutation stagedUploadsCreate($input: [StagedUploadInput!]!) { stagedUploadsCreate(input: $input) { stagedTargets { url resourceUrl parameters { name value } } userErrors { field message } } }';
+const FILE_CREATE_MUTATION = 'mutation fileCreate($files: [FileCreateInput!]!) { fileCreate(files: $files) { userErrors { field message } } }';
+const PRODUCT_SET_MUTATION = 'mutation productSet($input: ProductSetInput!, $synchronous: Boolean) { productSet(input: $input, synchronous: $synchronous) { product { id title status tags variants(first: 1) { nodes { id price } } media(first: 50) { nodes { id mediaContentType status } } images(first: 50) { nodes { id } } } productSetOperation { id status userErrors { field message code } } } }';
+const PRODUCT_READBACK_QUERY = 'query product($id: ID!) { product(id: $id) { id title status tags descriptionHtml variants(first: 1) { nodes { id price } } media(first: 50) { nodes { id mediaContentType status } } images(first: 50) { nodes { id } } } }';
+
+function b64ToBytes(b64) {
+  const bin = atob(String(b64).replace(/\s/g, ''));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+// The full B chain. Returns the workflow's own Respond body object
+// ({ status: 'success', ... } or { status: 'failed', ... }).
+async function executeListingB(env, shop, state, body) {
+  const facts = {
+    title: body.title,
+    price: body.price ?? null,
+    tags: body.tags,
+    image_count: Array.isArray(body.images) ? body.images.length : 0,
+    images: body.images,
+    description: body.description ?? null,
+    material: body.material ?? null,
+    batch_id: body.batch_id ?? null,
+    scenario: body.scenario,
+    competitors: body.competitors ?? [],
+  };
+  const fail = async (stage, reason, extra = {}) => {
+    const out = { status: 'failed', batch_id: extra.batch_id ?? facts.batch_id ?? null, failure_stage: stage, failure_reason: reason, title: extra.title ?? facts.title, price: extra.price ?? facts.price, image_count: extra.image_count ?? facts.image_count };
+    await alertOwner(env, state, `Workflow B — 上架失败（${stage}）：${out.title}`, `Workflow B — 上架失败。\n阶段：${stage}\n商品：${out.title}（${out.price}）\n原因：${reason}\n图片数：${out.image_count}\n本流程已停止，未创建商品。\n若是 upload 阶段 403：token 缺 write_files scope，需在 Shopify 后台重新生成带 write_files 的 Admin API token 并更新 n8n 凭证。`);
+    return out;
+  };
+  const validate = validateListingPayload(body);
+  if (!validate.ok) {
+    return fail('payload', validate.failure_reason, { batch_id: validate.batch_id, title: validate.title, price: validate.price, image_count: validate.image_count });
+  }
+  const research = await researchCompetitors(facts, validate);
+  // Pricing: provider routing mirrors AI Provider? / Response OK?.
+  let priceInput = null;
+  const provider = state.setup.aiProvider;
+  if (provider === 'claude' || provider === 'gemini') {
+    const userText = `Research table: ${JSON.stringify(research)}\nTitle: ${facts.title}\nScenario: ${facts.scenario}\nTags: ${(facts.tags || []).join(', ')}\nFolder price (USD, null when the folder name had no price): ${facts.price ?? 'null'}`;
+    try {
+      const item = provider === 'claude'
+        ? await callClaudeRaw(env, { model: env.HANDSOFF_CLAUDE_MODEL || 'claude-opus-5-5', system: PRICE_SYSTEM_PROMPT, user: userText, schema: PRICE_SCHEMA_CLAUDE, maxTokens: 1024 })
+        : await callGeminiRaw(env, { model: env.HANDSOFF_GEMINI_MODEL || 'gemini-4-carbon', system: PRICE_SYSTEM_PROMPT, user: userText, schema: PRICE_SCHEMA_GEMINI, maxTokens: 8192 });
+      if ((item.content || item.candidates) && !item.error) priceInput = parseAiPrice(item);
+    } catch {
+      priceInput = null; // AI Price Response OK? false -> Apply AI Price directly
+    }
+  }
+  const pricing = applyAiPrice(research, facts, validate, priceInput);
+  if (!pricing.ok) {
+    return fail('pricing', pricing.failure_reason, { batch_id: pricing.batch_id, title: pricing.title, price: pricing.price, image_count: pricing.image_count });
+  }
+  // Images: staged upload per image, then one fileCreate.
+  const images = pricing.images;
+  const files = [];
+  for (let i = 0; i < images.length; i++) {
+    const im = images[i];
+    const bytes = b64ToBytes(im.data);
+    const staged = await shopifyGraphQL(env, shop, STAGED_UPLOADS_MUTATION, {
+      input: [{ resource: 'FILE', filename: im.filename, mimeType: im.contentType, httpMethod: 'PUT', fileSize: String(bytes.length) }],
+    });
+    const err = !staged ? { message: 'no response' } : (staged.error || (staged.errors && staged.errors.length ? staged.errors : null) || (staged.data && staged.data.stagedUploadsCreate && staged.data.stagedUploadsCreate.userErrors && staged.data.stagedUploadsCreate.userErrors.length ? staged.data.stagedUploadsCreate.userErrors : null));
+    if (err) return fail('upload', 'stagedUploadsCreate 失败：' + JSON.stringify(err).slice(0, 400), { image_count: images.length });
+    const targets = staged.data && staged.data.stagedUploadsCreate && staged.data.stagedUploadsCreate.stagedTargets;
+    if (!targets || !targets.length) return fail('upload', 'stagedUploadsCreate 未返回 stagedTarget', { image_count: images.length });
+    const t = targets[0];
+    let putOk = true;
+    try {
+      const put = await fetch(t.url, { method: 'PUT', body: bytes });
+      if (!put.ok) putOk = false;
+    } catch {
+      putOk = false;
+    }
+    if (!putOk) return fail('upload', '上传到 staged target 失败：PUT ' + t.url, { image_count: images.length });
+    files.push({ filename: im.filename, contentType: im.contentType, resourceUrl: t.resourceUrl, byteSize: bytes.length });
+  }
+  const fc = await shopifyGraphQL(env, shop, FILE_CREATE_MUTATION, {
+    files: files.map((f) => ({ originalSource: f.resourceUrl, contentType: 'IMAGE', alt: f.filename, filename: f.filename })),
+  });
+  const fcErr = !fc ? { message: 'no response' } : (fc.error || (fc.errors && fc.errors.length ? fc.errors : null) || (fc.data && fc.data.fileCreate && fc.data.fileCreate.userErrors && fc.data.fileCreate.userErrors.length ? fc.data.fileCreate.userErrors : null));
+  if (fcErr) return fail('upload', 'fileCreate 失败：' + JSON.stringify(fcErr).slice(0, 400), { image_count: files.length });
+  // Build Product Body, verbatim logic.
+  const d = typeof facts.description === 'string' ? facts.description.trim() : '';
+  const f = typeof facts.material === 'string' ? facts.material.trim() : '';
+  const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  const br = (s) => esc(s).replace(/\n/g, '<br>');
+  let plain = null, html = null;
+  if (d && f) { plain = d + '\n\nMaterial: ' + f; html = br(d) + '<br><br>Material: ' + esc(f); }
+  else if (d) { plain = d; html = br(d); }
+  else if (f) { plain = 'Material: ' + f; html = 'Material: ' + esc(f); }
+  const finalPrice = pricing.final_price;
+  const scenarioTag = 'sc:' + String(pricing.scenario || facts.scenario || '').trim();
+  const finalTags = [...(Array.isArray(facts.tags) ? facts.tags : []), scenarioTag];
+  const variant = { price: Number(finalPrice).toFixed(2), optionValues: [{ optionName: 'Title', name: 'Default Title' }] };
+  const compareAt = pricing.compare_at_price;
+  if (typeof compareAt === 'number' && Number.isFinite(compareAt) && compareAt > 0) variant.compareAtPrice = Number(compareAt).toFixed(2);
+  const input = {
+    title: facts.title,
+    status: 'ACTIVE',
+    tags: finalTags,
+    productOptions: [{ name: 'Title', values: [{ name: 'Default Title' }] }],
+    variants: [variant],
+    files: files.map((x) => ({ originalSource: x.resourceUrl, contentType: 'IMAGE', alt: x.filename, filename: x.filename })),
+  };
+  if (html !== null) input.descriptionHtml = html;
+  const created = await shopifyGraphQL(env, shop, PRODUCT_SET_MUTATION, { input, synchronous: true });
+  // Parse Create Result, verbatim logic.
+  const buildBase = { title: facts.title, price: finalPrice, tags: finalTags, image_count: files.length, batch_id: pricing.batch_id ?? null, expected_description_plain: plain, description_present: plain !== null, final_price: finalPrice, folder_price: pricing.folder_price ?? null, ai_price: pricing.ai_price ?? null, compare_at_price: compareAt ?? null, deviation_reason: pricing.deviation_reason ?? '', research_status: pricing.research_status ?? '待核', price_min: pricing.price_min ?? null, price_max: pricing.price_max ?? null, price_anchor: pricing.price_anchor ?? null };
+  const cErr = !created ? { message: 'no response' } : (created.error || (created.errors && created.errors.length ? created.errors : null));
+  const op = created && created.data && created.data.productSet && created.data.productSet.productSetOperation;
+  const userErrs = op && op.userErrors && op.userErrors.length ? op.userErrors : null;
+  const product = created && created.data && created.data.productSet && created.data.productSet.product;
+  if (cErr || userErrs || !product || !product.id) {
+    const reason = '创建商品失败：' + JSON.stringify(cErr || userErrs || '未返回商品').slice(0, 400);
+    return fail('create', reason, { batch_id: buildBase.batch_id, title: buildBase.title, price: buildBase.price, image_count: buildBase.image_count });
+  }
+  // Wait - Media Settle (5s, verbatim), then read back + verify.
+  await new Promise((r) => setTimeout(r, 5000));
+  const back = await shopifyGraphQL(env, shop, PRODUCT_READBACK_QUERY, { id: product.id });
+  // Verify Product, verbatim logic.
+  const checks = { title: false, price: false, images: false, description: null };
+  const bp = back && back.data && back.data.product;
+  if (!bp) {
+    return fail('verify', '回读失败：未返回商品' + (back && back.error ? '（' + JSON.stringify(back.error).slice(0, 200) + '）' : ''), { batch_id: buildBase.batch_id, title: buildBase.title, price: buildBase.price, image_count: buildBase.image_count });
+  }
+  checks.title = String(bp.title || '').trim() === String(buildBase.title).trim();
+  const actualPrice = bp.variants && bp.variants.nodes && bp.variants.nodes[0] ? bp.variants.nodes[0].price : null;
+  checks.price = actualPrice !== null && Number(actualPrice).toFixed(2) === Number(buildBase.price).toFixed(2);
+  const actualImages = bp.images && bp.images.nodes ? bp.images.nodes.length : 0;
+  checks.images = actualImages === buildBase.image_count;
+  if (buildBase.description_present) {
+    const expected = buildBase.expected_description_plain || '';
+    const actual = bp.descriptionHtml || '';
+    const norm = (s) => s.replace(/<br\s*\/?>/gi, '\n').replace(/<\/p>/gi, '\n').replace(/<\/div>/gi, '\n')
+      .replace(/<[^>]+>/g, '')
+      .replace(/&nbsp;/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"')
+      .replace(/&#0?39;/g, "'").replace(/&apos;/g, "'").replace(/&amp;/g, '&')
+      .replace(/\s+/g, ' ').trim();
+    checks.description = norm(actual) === norm(expected);
+  }
+  const failed = [];
+  if (!checks.title) failed.push('标题不符｜期望: ' + buildBase.title + '｜实得: ' + (bp.title || ''));
+  if (!checks.price) failed.push('价格不符｜期望: ' + Number(buildBase.price).toFixed(2) + '｜实得: ' + (actualPrice === null ? '无' : actualPrice));
+  if (!checks.images) failed.push('图片数不符｜期望: ' + buildBase.image_count + '｜实得: ' + actualImages);
+  if (checks.description === false) failed.push('描述不符｜期望: ' + (buildBase.expected_description_plain || '').slice(0, 300) + '｜实得: ' + (bp.descriptionHtml || '').slice(0, 300));
+  if (failed.length) {
+    return fail('verify', failed.join('；'), { batch_id: buildBase.batch_id, title: buildBase.title, price: buildBase.price, image_count: buildBase.image_count });
+  }
+  // Respond - Success, verbatim body (log_ok/log_error describe the
+  // Sheets log in the original; Sheets logging is omitted in the
+  // cloud, so they report "no log error").
+  return { status: 'success', batch_id: buildBase.batch_id, product_id: product.id, title: buildBase.title, price: buildBase.price, tags: finalTags, image_count: buildBase.image_count, log_ok: true, log_error: null };
+}
+
+async function handleListingIngest(request, env) {
+  const shop = await requireAppShop(request, env);
+  if (!shop) return json({ ok: false, code: 'BAD_TOKEN' }, 401);
+  if (!(await checkRateLimit(env.OAUTH_STORE, `listingb:${shop}`, 60, 3600))) {
+    return json({ ok: false, code: 'RATE_LIMITED' }, 429);
+  }
+  let body;
+  try {
+    body = await readJson(request);
+  } catch {
+    return json({ status: 'failed', batch_id: null, failure_stage: 'payload', failure_reason: 'request body is not valid JSON', title: '', price: null, image_count: 0 }, 400);
+  }
+  const state = await loadAppState(env.OAUTH_STORE, shop);
+  if (!automationEnabled(state, 'B')) {
+    return json({ status: 'failed', batch_id: (body && body.batch_id) ?? null, failure_stage: 'automation_off', failure_reason: 'Workflow B is turned off for this shop.', title: (body && body.title) || '', price: (body && body.price) ?? null, image_count: body && Array.isArray(body.images) ? body.images.length : 0 }, 403);
+  }
+  try {
+    const result = await executeListingB(env, shop, state, body || {});
+    return json(result, 200);
+  } catch (e) {
+    console.log(`listing B shop=${shop} error=${String(e?.message ?? e).slice(0, 200)}`);
+    return json({ status: 'failed', batch_id: (body && body.batch_id) ?? null, failure_stage: 'internal', failure_reason: String(e?.message ?? e).slice(0, 200), title: (body && body.title) || '', price: (body && body.price) ?? null, image_count: body && Array.isArray(body.images) ? body.images.length : 0 }, 200);
+  }
+}
+
+// ---------------------------------------------------------------------
+// Workflows C + D — support email automations
+//
+// Both workflows trigger on a Gmail poll of the MERCHANT's own mailbox
+// (Gmail Trigger, every minute). This app holds only Shopify
+// permissions and has no channel to read a merchant's mailbox, so the
+// trigger source cannot be wired inside the app — that gap is stated
+// plainly in the stage-2 report, not papered over. The full execution
+// logic of both workflows is ported below and reachable through the
+// HMAC-signed inbound endpoint (POST /webhooks/inbound-email,
+// X-HandsOff-Signature: base64 HMAC-SHA256 of the raw body with
+// INBOUND_EMAIL_SECRET), which is the integration point for any
+// future mailbox forwarder. Payload: { shop, workflow: 'C'|'D', from,
+// subject, body, snippet?, payload? } in the Gmail Trigger's output
+// shape. "Gmail Create Draft" becomes a sendMail() delivery of the
+// finished draft to the shop's notification address (the cloud has no
+// mailbox to hold a draft in); the draft text itself is untouched.
+//
+// Stage 4 (2026-12-23) wires the trigger after all — through OUR OWN
+// mailbox, not the merchant's: each shop gets a plus address on
+// MAIL_USER (see storeInboxAddress below), and /internal/tick polls
+// that mailbox through the Gmail API, routes each unread message by
+// its plus tag and feeds it to the same shared dispatch the HMAC
+// endpoint uses (runInboundEmailWorkflow). The merchant forwards
+// their support mail to the shop's address (or publishes it
+// directly); the app still never touches the merchant's own mailbox.
+// ---------------------------------------------------------------------
+
+const ORDER_BY_NAME_QUERY = 'query GetOrderByName($name: String!) { orders(first: 1, query: $name) { edges { node { id name displayFinancialStatus displayFulfillmentStatus totalPriceSet { shopMoney { amount currencyCode } } shippingAddress { country } lineItems(first: 10) { edges { node { title quantity } } } } } } }';
+
+async function lookupOrderByNumber(env, shop, orderNumber) {
+  const resp = await shopifyGraphQL(env, shop, ORDER_BY_NAME_QUERY, { name: 'name:#' + orderNumber });
+  return resp;
+}
+
+function orderFactsFromLookup(extract, lookupResp, lookupRan) {
+  const node = lookupResp?.data?.orders?.edges?.[0]?.node;
+  const found = lookupRan ? ((lookupResp?.data?.orders?.edges?.length || 0) > 0) : false;
+  return {
+    customer_message: extract.normalized_body,
+    customer_subject: extract.subject,
+    customer_email: extract.from,
+    order_number: extract.order_number || '',
+    order_found: lookupRan ? found : false,
+    order_status: node?.displayFinancialStatus || '',
+    fulfilment_status: node?.displayFulfillmentStatus || '',
+    shipping_country: node?.shippingAddress?.country || '',
+    order_total: node?.totalPriceSet?.shopMoney?.amount || '',
+    order_currency: node?.totalPriceSet?.shopMoney?.currencyCode || '',
+    line_items_summary: (node?.lineItems?.edges || []).map((e) => (e.node.title || '') + ' x' + (e.node.quantity || 1)).join('; '),
+    order_lookup_failed: !!extract.order_number && !((lookupResp?.data?.orders?.edges?.length || 0) > 0),
+  };
+}
+
+// Extract Order Number (workflow D version), verbatim logic.
+function extractOrderNumberD(item) {
+  const subject = item.subject || '';
+  let body = item.snippet || '';
+  if (item.payload && item.payload.parts) {
+    const part = item.payload.parts.find((x) => x.mimeType === 'text/plain');
+    if (part && part.body && part.body.data) { body = Buffer.from(part.body.data, 'base64').toString('utf8'); }
+  }
+  const normalized = body.replace(/^>.*$/gm, '').replace(/^On .* wrote:$/gm, '')
+    .replace(/^--\s*$/gm, '').replace(/^Sent from my iPhone.*$/gm, '').trim();
+  const hay = subject + '\n' + normalized;
+  let order_number = '';
+  const numeric = hay.match(/(?:order|#)\s*#?(\d{4,8})\b/i);
+  if (numeric) { order_number = numeric[1]; } else {
+    const alpha = hay.match(/(?:order|#)\s*#?([A-Za-z0-9][A-Za-z0-9-]{4,})\b/i);
+    if (alpha) { order_number = alpha[1]; }
+  }
+  return { subject, from: item.from || '', normalized_body: normalized, order_number };
+}
+
+// Extract Order Number (workflow C version), verbatim logic.
+function extractOrderNumberC(j) {
+  const subject = j.subject || '';
+  const body = j.body || j.text || j.snippet || '';
+  const from = (j.from && j.from.value) || j.from || '';
+  const lines = String(body).split(/\r?\n/);
+  const kept = [];
+  for (const line of lines) {
+    if (/^\s*>/.test(line)) continue;
+    if (/^\s*On .+ wrote:\s*$/i.test(line)) break;
+    if (/^\s*-{2,}\s*Original Message\s*-{2,}/i.test(line)) break;
+    if (/^\s*--\s*$/.test(line)) break;
+    if (/^\s*Sent from my (iPhone|iPad|Android)/i.test(line)) break;
+    kept.push(line);
+  }
+  const normalized_body = kept.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  const text = subject + '\n' + normalized_body;
+  let order_number = null;
+  const anchored = text.match(/(?:order\s*(?:number|no\.?|#)?\s*#?)\s*(\d{4,8})\b/i);
+  if (anchored) order_number = anchored[1];
+  else {
+    const numeric = text.match(/#?\b(\d{4,8})\b/);
+    if (numeric) order_number = numeric[1];
+    else {
+      const alpha = text.match(/(?:order\s*#?\s*|#)\s*([A-Za-z0-9][A-Za-z0-9-]{4,})/i);
+      if (alpha) order_number = alpha[1];
+    }
+  }
+  return { order_number, has_order_number: !!order_number, normalized_body, subject, from, received_at: j.internalDate || j.date || '' };
+}
+
+// ---------------------------------------------------------------------
+// Workflow D — Order Status Lookup
+// ---------------------------------------------------------------------
+
+const ORDER_REPLY_SYSTEM_PROMPT = `PROMPT v1.0 — Order Status Reply
+
+You draft a reply to a customer asking about their order, for a Shopify menswear store. Use ONLY the facts given — never invent order numbers, dates, tracking numbers, or delivery promises. If order_found is false, say plainly that the order could not be found and ask the customer to double-check the order number. If the order was found, you may quote its status, fulfilment status, country, total, and line items exactly as given. Short, polite, plain English. No hype, no emojis.
+
+Return ONLY a JSON object with exactly these keys: {"reply_subject": string, "reply_body": string, "order_found": boolean}. order_found must match the order_found fact you were given.`;
+
+const ORDER_REPLY_SCHEMA_CLAUDE = {
+  type: 'object',
+  properties: { reply_subject: { type: 'string' }, reply_body: { type: 'string' }, order_found: { type: 'boolean' } },
+  required: ['reply_subject', 'reply_body', 'order_found'],
+  additionalProperties: false,
+};
+const ORDER_REPLY_SCHEMA_GEMINI = {
+  type: 'OBJECT',
+  properties: { reply_subject: { type: 'STRING' }, reply_body: { type: 'STRING' }, order_found: { type: 'BOOLEAN' } },
+  required: ['reply_subject', 'reply_body', 'order_found'],
+};
+
+function orderReplyUserText(f) {
+  return `Customer email: ${f.customer_email}\nSubject: ${f.customer_subject}\nMessage: ${f.customer_message}\nOrder number: ${f.order_number}\nOrder found in Shopify: ${f.order_found}\nOrder status: ${f.order_status}\nFulfilment status: ${f.fulfilment_status}\nShipping country: ${f.shipping_country}\nOrder total: ${f.order_total} ${f.order_currency}\nLine items: ${f.line_items_summary}\nLookup failed: ${f.lookup_failed}`;
+}
+
+function parseOrderReply(item, facts) {
+  const { parsed, parse_error, parse_error_message } = parseAiJson(item);
+  let reply_subject = '';
+  let reply_body = '';
+  let order_found = false;
+  let err = parse_error;
+  let errMsg = parse_error_message;
+  if (!err) {
+    if (typeof parsed !== 'object' || parsed === null || typeof parsed.reply_subject !== 'string' || typeof parsed.reply_body !== 'string' || typeof parsed.order_found !== 'boolean') {
+      err = true;
+      errMsg = 'AI reply JSON is missing reply_subject (string), reply_body (string) or order_found (boolean).';
+    } else {
+      reply_subject = parsed.reply_subject.trim();
+      reply_body = parsed.reply_body.trim();
+      order_found = parsed.order_found;
+      if (!reply_body) { err = true; errMsg = 'AI returned an empty reply body.'; }
+    }
+  }
+  return { customer_email: facts.customer_email, order_number: facts.order_number, order_found, reply_subject, reply_body, parse_error: err, parse_error_message: errMsg };
+}
+
+// Build Order Reply From Template (workflow D), verbatim logic.
+function buildOrderReplyFromTemplate(input, facts) {
+  const orderNumber = facts.order_number || '';
+  const found = !!facts.order_found;
+  const fulfilment = String(facts.fulfilment_status || '').toUpperCase();
+  const financial = String(facts.order_status || '').toUpperCase();
+  const total = facts.order_total || '';
+  const currency = facts.order_currency || '';
+  const items = facts.line_items_summary || '';
+  const country = facts.shipping_country || '';
+  const greeting = pickByHash(orderNumber, 2) === 0 ? 'Hi there,' : 'Hello,';
+  let reply_subject = '';
+  let reply_body = '';
+  const order_found = found;
+  if (!found) {
+    reply_subject = 'Your order status update';
+    reply_body = greeting + ' Thanks for reaching out. We couldn\'t find order ' + orderNumber + ' in our system. Could you double-check the order number and reply with it? Once we have the right number, we\'ll look it up right away. Thanks for your patience.';
+  } else if (fulfilment === 'FULFILLED') {
+    reply_subject = 'Your order ' + orderNumber + ' has shipped';
+    reply_body = greeting + ' Thanks for reaching out. Your order ' + orderNumber + ' has shipped (' + facts.fulfilment_status + ').' + (items ? ' Items: ' + items + '.' : '') + (total ? ' Total: ' + total + ' ' + currency + '.' : '') + (country ? ' Shipping to ' + country + '.' : '') + ' Thanks for shopping with us.';
+  } else {
+    const statusWord = financial === 'PAID' ? 'paid and being prepared' : (financial ? financial.toLowerCase() : 'being processed');
+    reply_subject = 'Update on your order ' + orderNumber;
+    reply_body = greeting + ' Thanks for reaching out. Your order ' + orderNumber + ' is ' + statusWord + '.' + (items ? ' Items: ' + items + '.' : '') + (total ? ' Total: ' + total + ' ' + currency + '.' : '') + ' We\'ll email you as soon as it ships. Thanks for shopping with us.';
+  }
+  return { customer_email: facts.customer_email, order_number: orderNumber, order_found, reply_subject, reply_body, parse_error: false, parse_error_message: '', fallback_used: true, fallback_reason: fallbackReasonOf(input) };
+}
+
+// "Gmail Create Draft" in the cloud: the draft is delivered to the
+// shop's notification address for the owner to review and send (the
+// app cannot create drafts inside the merchant's mailbox).
+async function deliverDraftToOwner(env, state, workflowLabel, draft) {
+  const to = notifyEmailOf(state);
+  if (!to) return { ok: false, transport: 'none', reason: 'no-notify-email' };
+  const text = `DRAFT — not sent. Workflow ${workflowLabel} prepared this reply for ${draft.customer_email}; review it and send it from your own mailbox.\n\n${draft.reply_body}`;
+  return sendMail(env, { to, subject: draft.reply_subject, text });
+}
+
+async function executeOrderStatusLookup(env, shop, state, message) {
+  const extract = extractOrderNumberD(message);
+  let lookupResp = null;
+  let lookupRan = false;
+  if (extract.order_number) {
+    lookupRan = true;
+    lookupResp = await lookupOrderByNumber(env, shop, extract.order_number);
+    const foundEdges = lookupResp?.data?.orders?.edges?.length || 0;
+    if (!(foundEdges > 0)) {
+      await alertOwner(env, state, 'Workflow D — order not found in Shopify.', `Workflow D — order not found in Shopify.\nOrder number ${extract.order_number} was not found (or the lookup failed — check the GraphQL credential and the YOUR-STORE URL).\nThe run continues: Claude drafts a reply saying the order could not be found, with no invented facts.`);
+    }
+  }
+  const f = orderFactsFromLookup(extract, lookupResp, lookupRan);
+  const facts = {
+    customer_message: f.customer_message, customer_subject: f.customer_subject, customer_email: f.customer_email,
+    order_number: f.order_number, order_found: f.order_found, order_status: f.order_status,
+    fulfilment_status: f.fulfilment_status, shipping_country: f.shipping_country, order_total: f.order_total,
+    order_currency: f.order_currency, line_items_summary: f.line_items_summary, lookup_failed: f.order_lookup_failed,
+  };
+  const draft = await aiOrTemplate(
+    env,
+    state,
+    {
+      claude: { model: 'claude-sonnet-5-5', system: ORDER_REPLY_SYSTEM_PROMPT, user: orderReplyUserText(facts), schema: ORDER_REPLY_SCHEMA_CLAUDE, maxTokens: 1024 },
+      gemini: { model: env.HANDSOFF_GEMINI_MODEL || 'gemini-4-carbon', system: ORDER_REPLY_SYSTEM_PROMPT, user: orderReplyUserText(facts), schema: ORDER_REPLY_SCHEMA_GEMINI, maxTokens: 1024 },
+    },
+    (item) => parseOrderReply(item, facts),
+    (input) => buildOrderReplyFromTemplate(input, facts),
+  );
+  // Workflow D's "Alert AI Failed" node is dead in the source JSON
+  // (defined but never connected) — not sent, as in the original.
+  const delivered = await deliverDraftToOwner(env, state, 'D', draft);
+  return { executed: delivered.ok, action: 'draft_created', transport: delivered.transport, reason: delivered.ok ? undefined : delivered.reason };
+}
+
+// ---------------------------------------------------------------------
+// Workflow C — Support Inbox Triage
+// ---------------------------------------------------------------------
+
+function supportPolicyOf(state) {
+  const setup = state && state.setup ? state.setup : {};
+  return {
+    shipping_policy: seamStr({ setup }, 'policyShipping', 'PASTE YOUR REAL POLICY HERE'),
+    returns_policy: seamStr({ setup }, 'policyReturns', 'PASTE YOUR REAL POLICY HERE'),
+    refund_policy: seamStr({ setup }, 'policyRefund', 'PASTE YOUR REAL POLICY HERE'),
+    size_guide: seamStr({ setup }, 'policySizeGuide', ''),
+    tone_policy: seamStr({ setup }, 'policyTone', 'PASTE YOUR REAL POLICY HERE'),
+    escalation_policy: seamStr({ setup }, 'policyEscalation', 'PASTE YOUR REAL POLICY HERE'),
+  };
+}
+
+// Classify Support Email (keyword mode), verbatim logic.
+function classifySupportKeyword(facts, policy, categoryKey) {
+  const msg = (facts.normalized_body || '').toLowerCase();
+  const subj = (facts.subject || '').toLowerCase();
+  const text = msg + '\n' + subj;
+  const contains = (s, words) => words.some((w) => s.includes(w));
+  const refundWords = ['refund', 'chargeback', 'return my money', 'money back', '退款', '退钱'];
+  const returnWords = ['return', 'exchange', '退货', '换货'];
+  const sizeWords = ['size', 'fit', 'too big', 'too small', '尺码', '大小', '偏大', '偏小'];
+  const shippingWords = ['shipping', 'delivery', 'tracking', 'shipped', 'arrive', '快递', '物流', '发货'];
+  const qualityWords = ['defect', 'broken', 'damaged', 'quality', 'torn', 'stain', '破损', '质量', '瑕疵'];
+  const orderWords = ['order', '订单'];
+  let intent = 'other';
+  if (contains(text, refundWords)) intent = 'refund';
+  else if (contains(text, returnWords)) intent = 'return';
+  else if (contains(text, sizeWords)) intent = 'size';
+  else if (contains(text, shippingWords)) intent = 'shipping';
+  else if (contains(text, qualityWords)) intent = 'quality';
+  else if (contains(text, orderWords)) intent = 'order';
+  const riskWords = ['lawyer', 'legal', 'sue', 'chargeback', 'fraud', 'scam', 'threat', '起诉', '律师', '欺诈', '威胁'];
+  const high_risk = contains(text, riskWords);
+  const policy_placeholders = ['shipping_policy', 'returns_policy', 'refund_policy', 'tone_policy', 'escalation_policy'].filter((k) => (policy[k] || '').includes('PASTE YOUR REAL POLICY HERE'));
+  const qa_required = intent === 'refund' || facts.lookup_failed || policy_placeholders.length > 0;
+  const category = categoryKey;
+  const sentiment = high_risk ? 'angry' : (contains(text, ['thank', 'love', 'great', '谢谢']) ? 'positive' : 'neutral');
+  const summary = 'Intent ' + intent + ' (keyword classify).' + (high_risk ? ' High-risk words detected.' : '') + (qa_required ? ' QA required.' : '');
+  const suggested_action = high_risk ? 'escalate' : 'draft';
+  return { intent, category, sentiment, high_risk, qa_required, summary, suggested_action, policy_placeholders, classify_source: 'keyword' };
+}
+
+const CLASSIFY_SYSTEM_PROMPT = `PROMPT v1.0 — Support Classify (Claude)
+
+You triage ONE customer support email for a Shopify menswear store. Read the subject and the cleaned customer message, then classify it. You only classify — you never write a reply here.
+
+Rules:
+- intent must be exactly one of: shipping, size, return, refund, order, quality, other. Judge by what the customer mainly wants.
+- high_risk is true when the message contains legal threats, a chargeback threat, fraud or scam accusations, abuse, or anything a human must handle personally. When unsure, set high_risk true.
+- qa_required is true when the intent is refund, when the order lookup failed, or when any store policy text still contains the placeholder "PASTE YOUR REAL POLICY HERE". You are told which policies are placeholders in the policy_placeholders list; when that list is non-empty, qa_required is true.
+- summary is one short plain-English sentence for the store owner.
+
+Return ONLY a JSON object with exactly these keys: {"intent": one of the values above, "sentiment": "positive" | "neutral" | "angry", "high_risk": boolean, "qa_required": boolean, "summary": string, "suggested_action": "draft" | "escalate"}.`;
+
+const CLASSIFY_SCHEMA_CLAUDE = {
+  type: 'object',
+  properties: {
+    intent: { type: 'string', enum: ['shipping', 'size', 'return', 'refund', 'order', 'quality', 'other'] },
+    sentiment: { type: 'string', enum: ['positive', 'neutral', 'angry'] },
+    high_risk: { type: 'boolean' },
+    qa_required: { type: 'boolean' },
+    summary: { type: 'string' },
+    suggested_action: { type: 'string', enum: ['draft', 'escalate'] },
+  },
+  required: ['intent', 'sentiment', 'high_risk', 'qa_required', 'summary', 'suggested_action'],
+  additionalProperties: false,
+};
+
+// Parse Classify (AI mode), verbatim logic.
+function parseClassify(item, facts, policy, categoryKey) {
+  const { parsed, parse_error, parse_error_message } = parseAiJson(item);
+  const intents = ['shipping', 'size', 'return', 'refund', 'order', 'quality', 'other'];
+  const sentiments = ['positive', 'neutral', 'angry'];
+  let err = parse_error;
+  let errMsg = parse_error_message;
+  if (!err) {
+    if (typeof parsed !== 'object' || parsed === null || !intents.includes(parsed.intent) || !sentiments.includes(parsed.sentiment) || typeof parsed.high_risk !== 'boolean' || typeof parsed.qa_required !== 'boolean' || typeof parsed.summary !== 'string' || !['draft', 'escalate'].includes(parsed.suggested_action)) {
+      err = true;
+      errMsg = 'AI reply JSON is missing a valid intent, sentiment, high_risk, qa_required, summary or suggested_action.';
+    }
+  }
+  if (err) {
+    return { ...classifySupportKeyword(facts, policy, categoryKey), ai_parse_error: true, ai_parse_error_message: errMsg };
+  }
+  const policy_placeholders = ['shipping_policy', 'returns_policy', 'refund_policy', 'tone_policy', 'escalation_policy'].filter((k) => (policy[k] || '').includes('PASTE YOUR REAL POLICY HERE'));
+  const qa_required = parsed.qa_required === true || parsed.intent === 'refund' || facts.lookup_failed || policy_placeholders.length > 0;
+  return { intent: parsed.intent, category: categoryKey, sentiment: parsed.sentiment, high_risk: parsed.high_risk === true, qa_required, summary: parsed.summary, suggested_action: parsed.suggested_action, policy_placeholders, classify_source: 'claude', ai_parse_error: false, ai_parse_error_message: '' };
+}
+
+const SUPPORT_DRAFT_SYSTEM_PROMPT = `PROMPT v1.0 — Support Reply Draft (Claude)
+
+You draft a reply to ONE customer support email for a Shopify menswear store. Follow the store policies exactly — quote the shipping, returns and refund policy text as given and never invent policy terms, dates, tracking numbers, or delivery promises. If order_found is false, do not claim the order exists. If the lookup failed, say the order could not be located and ask the customer to confirm the order number. Keep the reply short, polite, and plain English, in the store's tone.
+
+Return ONLY a JSON object with exactly these keys: {"reply_subject": string, "reply_body": string, "order_found": boolean}. order_found must match the order_found fact you were given.`;
+
+const SUPPORT_DRAFT_SCHEMA_CLAUDE = {
+  type: 'object',
+  properties: { reply_subject: { type: 'string' }, reply_body: { type: 'string' }, order_found: { type: 'boolean' } },
+  required: ['reply_subject', 'reply_body', 'order_found'],
+  additionalProperties: false,
+};
+const SUPPORT_DRAFT_SCHEMA_GEMINI = {
+  type: 'OBJECT',
+  properties: { reply_subject: { type: 'STRING' }, reply_body: { type: 'STRING' }, order_found: { type: 'BOOLEAN' } },
+  required: ['reply_subject', 'reply_body', 'order_found'],
+};
+
+function supportFactsText(f) {
+  return `Customer email: ${f.customer_email}\nSubject: ${f.customer_subject}\nMessage: ${f.customer_message}\nOrder number: ${f.order_number}\nOrder found in Shopify: ${f.order_found}\nOrder status: ${f.order_status}\nFulfilment status: ${f.fulfilment_status}\nShipping country: ${f.shipping_country}\nOrder total: ${f.order_total} ${f.order_currency}\nLine items: ${f.line_items_summary}\nLookup failed: ${f.order_lookup_failed}`;
+}
+
+function supportPolicyText(p) {
+  return `Shipping policy: ${p.shipping_policy}\nReturns policy: ${p.returns_policy}\nRefund policy: ${p.refund_policy}\nSize guide: ${p.size_guide}\nTone: ${p.tone_policy}\nEscalation policy: ${p.escalation_policy}`;
+}
+
+function parseSupportDraft(item, facts) {
+  const { parsed, parse_error, parse_error_message } = parseAiJson(item);
+  let reply_subject = '';
+  let reply_body = '';
+  let order_found = false;
+  let err = parse_error;
+  let errMsg = parse_error_message;
+  if (!err) {
+    if (typeof parsed !== 'object' || parsed === null || typeof parsed.reply_subject !== 'string' || typeof parsed.reply_body !== 'string' || typeof parsed.order_found !== 'boolean') {
+      err = true;
+      errMsg = 'AI reply JSON is missing reply_subject (string), reply_body (string) or order_found (boolean).';
+    } else {
+      reply_subject = parsed.reply_subject.trim();
+      reply_body = parsed.reply_body.trim();
+      order_found = parsed.order_found;
+      if (!reply_body) { err = true; errMsg = 'AI returned an empty reply body.'; }
+    }
+  }
+  return { customer_email: facts.customer_email, order_number: facts.order_number, order_found, reply_subject, reply_body, parse_error: err, parse_error_message: errMsg };
+}
+
+// Build Support Reply From Template, verbatim logic.
+function buildSupportReplyFromTemplate(input, facts, classify, policy) {
+  const orderNumber = facts.order_number || '';
+  const found = !!facts.order_found;
+  const intent = classify.intent || 'other';
+  const policyLine = (t) => (t || '').includes('PASTE YOUR REAL POLICY HERE') ? 'Please see our store policy page for the current terms.' : (t || '');
+  const sg = policy.size_guide || '';
+  const greeting = pickByHash(orderNumber + '|' + intent, 2) === 0 ? 'Hi there,' : 'Hello,';
+  const item = intent === 'return'
+    ? { subject: 'About your return request', body: greeting + ' Thanks for reaching out. ' + policyLine(policy.returns_policy) + ' If you\'d like to start a return, reply to this email and we\'ll help you through it. Thanks for your patience.' }
+    : intent === 'refund'
+      ? { subject: 'About your refund request', body: greeting + ' Thanks for reaching out. ' + policyLine(policy.refund_policy) + ' If you\'d like us to look into a refund, reply with your order number and we\'ll check it right away. Thanks for your patience.' }
+      : intent === 'size'
+        ? { subject: 'About sizing', body: greeting + ' Thanks for reaching out. ' + (sg ? sg + ' ' : 'Please check the size guide on the product page. ') + 'If you tell us your usual size and how this one fits, we\'ll help you pick the right size. Thanks for your patience.' }
+        : intent === 'shipping'
+          ? { subject: 'About your delivery', body: greeting + ' Thanks for reaching out. ' + policyLine(policy.shipping_policy) + (facts.order_number ? ' Your order ' + facts.order_number + ' status: ' + (facts.order_status || 'unknown') + ', fulfilment: ' + (facts.fulfilment_status || 'unknown') + '.' : '') + ' Thanks for your patience.' }
+          : intent === 'quality'
+            ? { subject: 'About the item quality', body: greeting + ' Thanks for reaching out, and sorry to hear about the issue. Could you send us a photo of the problem? Once we see it, we\'ll sort it out for you. Thanks for your patience.' }
+            : intent === 'order'
+              ? { subject: 'About your order', body: greeting + ' Thanks for reaching out. ' + (found ? 'Your order ' + orderNumber + ' status: ' + (facts.order_status || 'unknown') + ', fulfilment: ' + (facts.fulfilment_status || 'unknown') + '.' + (facts.line_items_summary ? ' Items: ' + facts.line_items_summary + '.' : '') + (facts.order_total ? ' Total: ' + facts.order_total + ' ' + facts.order_currency + '.' : '') : 'We couldn\'t find that order in our system. Could you double-check the order number and reply with it?') + ' Thanks for your patience.' }
+              : { subject: 'Thanks for reaching out', body: greeting + ' Thanks for reaching out. We\'ve received your message and will get back to you shortly. If your question is about an order, reply with the order number and we\'ll look it up. Thanks for your patience.' };
+  return { customer_email: facts.customer_email, order_number: orderNumber, order_found: found, reply_subject: item.subject, reply_body: item.body, parse_error: false, parse_error_message: '', fallback_used: true, fallback_reason: fallbackReasonOf(input) };
+}
+
+const QA_SYSTEM_PROMPT = `PROMPT v1.0 — Support Reply QA (Claude)
+
+You check ONE drafted support reply for a Shopify menswear store before it is saved as a draft. The draft must follow the store policies exactly and must not invent facts. Fail the draft (passed=false) when ANY of these is true:
+- It quotes or implies a policy term that is not in the given policy text.
+- It invents an order number, date, tracking number, delivery promise, price, or discount that is not in the given facts.
+- It claims the order was found when order_found is false, or claims a status the facts do not support.
+- It is rude, sarcastic, or off-tone for a polite support reply.
+- The reply body is empty or clearly incomplete.
+When the draft passes, set passed=true and issues to an empty array. When it fails, list each problem in issues as a short plain-English sentence.
+
+Return ONLY a JSON object with exactly these keys: {"passed": boolean, "issues": [strings]}.`;
+
+const QA_SCHEMA_CLAUDE = {
+  type: 'object',
+  properties: { passed: { type: 'boolean' }, issues: { type: 'array', items: { type: 'string' } } },
+  required: ['passed', 'issues'],
+  additionalProperties: false,
+};
+
+// Parse QA (AI mode), verbatim logic.
+function parseQa(item, ctx) {
+  const { parsed, parse_error, parse_error_message } = parseAiJson(item);
+  let passed = false;
+  let issues = [];
+  let err = parse_error;
+  let errMsg = parse_error_message;
+  if (!err) {
+    if (typeof parsed !== 'object' || parsed === null || typeof parsed.passed !== 'boolean' || !Array.isArray(parsed.issues)) {
+      err = true;
+      errMsg = 'AI reply JSON is missing passed (boolean) or issues (array).';
+    } else {
+      passed = parsed.passed === true;
+      issues = parsed.issues.filter((x) => typeof x === 'string' && x.trim()).map((x) => x.trim());
+    }
+  }
+  return { customer_email: ctx.customer_email, order_number: ctx.order_number, order_found: ctx.order_found, reply_subject: ctx.reply_subject, reply_body: ctx.reply_body, qa_passed: !err && passed, qa_issues: err ? [errMsg] : issues, qa_source: 'claude', qa_error: err, qa_error_message: errMsg };
+}
+
+// Build QA (rules mode), verbatim logic.
+function buildQaFromRules(input, ctx, facts, policy) {
+  const issues = [];
+  const body = (ctx.reply_body || '');
+  const lower = body.toLowerCase();
+  const placeholderPolicies = ['shipping_policy', 'returns_policy', 'refund_policy', 'tone_policy', 'escalation_policy'].filter((k) => (policy[k] || '').includes('PASTE YOUR REAL POLICY HERE'));
+  if (!body.trim()) issues.push('Reply body is empty.');
+  if (!facts.order_found && /(has shipped|your order (is|was)|tracking number)/i.test(body)) issues.push('Draft claims order facts but the order was not found.');
+  if (placeholderPolicies.length > 0 && /(free returns|free shipping|30[- ]day|14[- ]day|full refund)/i.test(body)) issues.push('Draft states policy terms while a policy is still a placeholder.');
+  if (/(guaranteed delivery|will arrive (on|by)|delivery by)/i.test(body)) issues.push('Draft promises a delivery date.');
+  const money = lower.match(/\$ ?\d+(\.\d{2})?|\d+(\.\d{2})? ?(usd|dollars)/g) || [];
+  if (money.length > 0 && !facts.order_total) issues.push('Draft mentions a money amount but no order total is on record.');
+  if (/(idiot|stupid|shut up|damn)/i.test(body)) issues.push('Draft contains rude language.');
+  return { customer_email: ctx.customer_email, order_number: ctx.order_number, order_found: ctx.order_found, reply_subject: ctx.reply_subject, reply_body: ctx.reply_body, qa_passed: issues.length === 0, qa_issues: issues, qa_source: 'rules', qa_error: false, qa_error_message: '', fallback_used: true, fallback_reason: fallbackReasonOf(input) };
+}
+
+async function executeSupportTriage(env, shop, state, message) {
+  const j = message || {};
+  const extract = extractOrderNumberC(j);
+  let lookupResp = null;
+  let lookupRan = false;
+  if (extract.has_order_number) {
+    lookupRan = true;
+    lookupResp = await lookupOrderByNumber(env, shop, extract.order_number);
+  }
+  const f = orderFactsFromLookup(extract, lookupResp, lookupRan);
+  const policy = supportPolicyOf(state);
+  const categoryKey = templateCategoryKey(state.setup.category);
+  // Order Context: no order number OR order found -> continue; a
+  // number that was not found alerts and continues with
+  // order_found=false (the source's routing).
+  if (extract.has_order_number && !f.order_found) {
+    await alertOwner(env, state, 'Workflow C — Shopify order lookup failed.', `Workflow C — Shopify order lookup failed.\nOrder number ${extract.order_number} was not found (or the lookup failed — check the GraphQL credential).\nThe run continues with order_found=false; Claude drafts a reply saying the order could not be located, with no invented facts.`);
+  }
+  const classifyFacts = { normalized_body: extract.normalized_body, subject: extract.subject, lookup_failed: f.order_lookup_failed };
+  let classify;
+  const provider = state.setup.aiProvider;
+  if (provider === 'claude') {
+    const userText = `Subject: ${extract.subject}\nCustomer message: ${extract.normalized_body}\nOrder lookup failed: ${f.order_lookup_failed}\nPolicy placeholders (policies still holding the placeholder text): ${JSON.stringify(['shipping_policy', 'returns_policy', 'refund_policy', 'tone_policy', 'escalation_policy'].filter((k) => (policy[k] || '').includes('PASTE YOUR REAL POLICY HERE')))}`;
+    let item = null;
+    try {
+      item = await callClaudeRaw(env, { model: 'claude-haiku-5-5', system: CLASSIFY_SYSTEM_PROMPT, user: userText, schema: CLASSIFY_SCHEMA_CLAUDE, maxTokens: 1024 });
+    } catch {
+      item = null;
+    }
+    classify = item && (item.content || item.candidates) && !item.error
+      ? parseClassify(item, classifyFacts, policy, categoryKey)
+      : classifySupportKeyword(classifyFacts, policy, categoryKey);
+  } else {
+    classify = classifySupportKeyword(classifyFacts, policy, categoryKey);
+  }
+  if (classify.high_risk) {
+    await alertOwner(env, state, 'Workflow C — high-risk email escalated (human needed).', `Workflow C — high-risk support email escalated. Do NOT auto-reply.\nFrom: ${f.customer_email}\nSubject: ${f.customer_subject}\nSummary: ${classify.summary}\nEscalation policy: ${policy.escalation_policy}\nOriginal message:\n${extract.normalized_body}`);
+    return { executed: true, action: 'escalated' };
+  }
+  const draftFacts = { ...f };
+  const draft = await aiOrTemplate(
+    env,
+    state,
+    {
+      claude: { model: 'claude-opus-5-5', system: SUPPORT_DRAFT_SYSTEM_PROMPT, user: supportFactsText(draftFacts) + '\n' + supportPolicyText(policy), schema: SUPPORT_DRAFT_SCHEMA_CLAUDE, maxTokens: 1024 },
+      gemini: { model: env.HANDSOFF_GEMINI_MODEL || 'gemini-4-carbon', system: SUPPORT_DRAFT_SYSTEM_PROMPT, user: supportFactsText(draftFacts) + '\n' + supportPolicyText(policy), schema: SUPPORT_DRAFT_SCHEMA_GEMINI, maxTokens: 1024 },
+    },
+    (item) => parseSupportDraft(item, draftFacts),
+    (input) => buildSupportReplyFromTemplate(input, draftFacts, classify, policy),
+  );
+  // QA Required? — the trigger computation shared by Parse Draft and
+  // the template builder in the source.
+  const moneyRe = /\$ ?\d+(\.\d{2})?|\b\d+(\.\d{2})? ?(usd|dollars)\b/i;
+  const qaRequired = classify.intent === 'refund' || f.order_lookup_failed || classify.policy_placeholders.length > 0 || moneyRe.test(draft.reply_body || '');
+  let finalDraft = draft;
+  if (qaRequired) {
+    const qaCtx = { customer_email: draft.customer_email, order_number: draft.order_number, order_found: draft.order_found, reply_subject: draft.reply_subject, reply_body: draft.reply_body };
+    const qaUserText = supportFactsText(draftFacts) + '\n' + supportPolicyText(policy) + '\nDraft reply subject: ' + draft.reply_subject + '\nDraft reply body: ' + draft.reply_body;
+    let qa = null;
+    if (provider === 'claude') {
+      let item = null;
+      try {
+        item = await callClaudeRaw(env, { model: 'claude-haiku-5-5', system: QA_SYSTEM_PROMPT, user: qaUserText, schema: QA_SCHEMA_CLAUDE, maxTokens: 1024 });
+      } catch {
+        item = null;
+      }
+      if (item && (item.content || item.candidates) && !item.error) qa = parseQa(item, qaCtx);
+    }
+    if (!qa) qa = buildQaFromRules(null, qaCtx, draftFacts, policy);
+    if (qa.qa_error) {
+      // This is the one wired "Alert AI Failed" path in workflow C.
+      await alertOwner(env, state, 'Workflow C — AI step failed (fell back, check Claude key).', `Workflow C — AI step failed.\nStage: QA (Claude)\nError: ${qa.qa_error_message}\nThe run fell back automatically: the reply draft was checked by rules and delivered if it passed. Check the Claude API key in the credential if this keeps happening.`);
+    }
+    if (!qa.qa_passed) {
+      await alertOwner(env, state, 'Workflow C — reply draft FAILED QA (not sent).', `Workflow C — reply draft FAILED QA. It was NOT delivered.\nCustomer: ${qa.customer_email}\nOrder: ${qa.order_number || '(none)'}\nIssues:\n${qa.qa_issues.join('\n')}\nDraft that was held back:\n${qa.reply_body}`);
+      return { executed: false, reason: 'qa-failed' };
+    }
+    finalDraft = { ...draft, reply_subject: qa.reply_subject, reply_body: qa.reply_body, order_found: qa.order_found };
+  }
+  const delivered = await deliverDraftToOwner(env, state, 'C', finalDraft);
+  return { executed: delivered.ok, action: 'draft_created', transport: delivered.transport, reason: delivered.ok ? undefined : delivered.reason };
+}
+
+// ---------------------------------------------------------------------
+// Store inbox addresses + Gmail API polling (stage 4, 2026-12-23)
+//
+// Each shop's receiving address is a plus address on our own mailbox:
+//   MAIL_USER = ops@example.com, shop = atlas.myshopify.com
+//   -> ops+store-atlas@example.com
+// Derivation rule (deterministic both ways): tag = the shop's
+// myshopify subdomain, lowercased, with any character outside
+// [a-z0-9-] replaced by '-'; the address is
+// <MAIL_USER local part, without any existing +tag> + "+store-" +
+// tag + "@" + <MAIL_USER domain>. myshopify subdomains are unique
+// per shop, so tags never collide. Routing reverses it: an address
+// whose domain equals MAIL_USER's domain, whose local base (dots
+// ignored, as Gmail ignores them) equals MAIL_USER's base, and whose
+// plus part starts with "store-", routes to "<tag>.myshopify.com".
+// ---------------------------------------------------------------------
+
+export function storeTagForShop(shop) {
+  return String(shop || '').toLowerCase().replace(/\.myshopify\.com$/, '').replace(/[^a-z0-9-]/g, '-');
+}
+
+export function storeInboxAddress(mailUser, shop) {
+  if (!mailUser || !shop) return null;
+  const at = mailUser.lastIndexOf('@');
+  if (at <= 0) return null;
+  const baseLocal = mailUser.slice(0, at).split('+')[0];
+  const domain = mailUser.slice(at + 1);
+  return `${baseLocal}+store-${storeTagForShop(shop)}@${domain}`;
+}
+
+export function shopForInboxAddress(mailUser, address) {
+  if (!mailUser || !address) return null;
+  const at = mailUser.lastIndexOf('@');
+  if (at <= 0) return null;
+  const myBase = mailUser.slice(0, at).split('+')[0].replace(/\./g, '').toLowerCase();
+  const myDomain = mailUser.slice(at + 1).toLowerCase();
+  const m = /([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+)/.exec(String(address));
+  if (!m) return null;
+  if (m[2].toLowerCase() !== myDomain) return null;
+  const local = m[1];
+  const plus = local.indexOf('+');
+  if (plus === -1) return null;
+  if (local.slice(0, plus).replace(/\./g, '').toLowerCase() !== myBase) return null;
+  const tagPart = local.slice(plus + 1);
+  if (!tagPart.startsWith('store-')) return null;
+  const tag = tagPart.slice('store-'.length).toLowerCase();
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(tag)) return null;
+  return `${tag}.myshopify.com`;
+}
+
+// --- reading a message back out of a Gmail API payload ---
+
+function decodeEncodedWords(s) {
+  return String(s || '').replace(/=\?([^?]+)\?([BbQq])\?([^?]*)\?=/g, (whole, _charset, enc, text) => {
+    try {
+      if (enc.toUpperCase() === 'B') return Buffer.from(text, 'base64').toString('utf8');
+      const qp = text.replace(/_/g, ' ').replace(/=([0-9A-Fa-f]{2})/g, (_m, h) => String.fromCharCode(parseInt(h, 16)));
+      return Buffer.from(qp, 'latin1').toString('utf8');
+    } catch {
+      return whole;
+    }
+  });
+}
+
+function gmailHeaderMap(payload) {
+  const map = {};
+  for (const h of (payload && payload.headers) || []) {
+    const k = String((h && h.name) || '').toLowerCase();
+    if (k && !(k in map)) map[k] = String(h.value || '');
+  }
+  return map;
+}
+
+// First text/plain body in the payload tree (Gmail hands us the
+// MIME structure already parsed; part bodies are base64url data).
+function gmailPlainText(payload) {
+  if (!payload) return '';
+  if (payload.mimeType === 'text/plain' && payload.body && payload.body.data) {
+    return Buffer.from(String(payload.body.data).replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
+  }
+  for (const part of payload.parts || []) {
+    const t = gmailPlainText(part);
+    if (t) return t;
+  }
+  return '';
+}
+
+// Shapes a users.messages.get (format=full) response into the
+// message object the C/D executors consume — the same shape the
+// HMAC inbound endpoint accepts. `recipients` (To + Cc) rides along
+// for the poller's routing verification.
+function messageFromGmailPayload(full) {
+  const payload = (full && full.payload) || {};
+  const headers = gmailHeaderMap(payload);
+  const body = gmailPlainText(payload);
+  return {
+    recipients: `${headers.to || ''}, ${headers.cc || ''}`,
+    message: {
+      from: decodeEncodedWords(headers.from || ''),
+      subject: decodeEncodedWords(headers.subject || ''),
+      body,
+      snippet: body,
+      internalDate: full && full.internalDate ? String(full.internalDate) : (headers.date || ''),
+    },
+  };
+}
+
+// The one C/D dispatch, shared by the HMAC inbound endpoint and the
+// Gmail poller below — the two entry points can never drift apart.
+// Returns the handler-shaped result; throws only on execution errors
+// (callers decide what a throw means: the endpoint reports
+// EXECUTION_ERROR, the poller leaves the message unseen).
+async function runInboundEmailWorkflow(env, shop, workflow, message, knownState) {
+  const installed = await hasInstallRecord(env.OAUTH_STORE, shop);
+  if (!installed) return { ok: false, code: 'SHOP_NOT_INSTALLED' };
+  const state = knownState || (await loadAppState(env.OAUTH_STORE, shop));
+  if (!automationEnabled(state, workflow)) {
+    return { ok: true, executed: false, reason: 'automation_off' };
+  }
+  const result = workflow === 'C'
+    ? await executeSupportTriage(env, shop, state, message)
+    : await executeOrderStatusLookup(env, shop, state, message);
+  return { ok: true, ...result };
+}
+
+// Poll our own Gmail inbox once for C/D customer mail, through the
+// Gmail API. Called from /internal/tick; fully isolated — not
+// configured means a quiet skip, and any failure is caught, logged
+// and reported in the tick result without touching the per-shop
+// runs. Per installed shop: list unread messages addressed to the
+// shop's plus address, fetch each in full, verify the visible
+// recipients really carry this shop's tag (search can also match
+// Bcc / Delivered-To), dispatch to every enabled C/D workflow
+// through the shared runInboundEmailWorkflow, and only then mark
+// the message read (the UNREAD label is removed). Shops with C and
+// D both off are not even listed; a message whose dispatch errors
+// stays unread and is retried on a later tick.
+export async function pollStoreInbox(env) {
+  const creds = gmailCredentials(env);
+  if (!creds) return { skipped: 'mail-not-configured' };
+  const details = [];
+  let listed = 0;
+  let processed = 0;
+  try {
+    const shops = await listInstalledShops(env);
+    for (const shop of shops) {
+      try {
+        if (!(await hasInstallRecord(env.OAUTH_STORE, shop))) continue;
+        const state = await loadAppState(env.OAUTH_STORE, shop);
+        const targets = ['C', 'D'].filter((id) => automationEnabled(state, id));
+        if (!targets.length) continue;
+        const address = storeInboxAddress(env.MAIL_USER, shop);
+        const q = encodeURIComponent(`to:${address}`);
+        const listRes = await gmailApi(env, `/users/me/messages?labelIds=UNREAD&maxResults=10&q=${q}`);
+        const refs = Array.isArray(listRes && listRes.messages) ? listRes.messages : [];
+        for (const ref of refs) {
+          listed++;
+          try {
+            const full = await gmailApi(env, `/users/me/messages/${encodeURIComponent(ref.id)}?format=full`);
+            const shaped = messageFromGmailPayload(full);
+            if (shopForInboxAddress(env.MAIL_USER, shaped.recipients) !== shop) {
+              details.push({ shop, id: ref.id, skipped: 'recipient-mismatch' });
+              continue;
+            }
+            let allDone = true;
+            for (const wf of targets) {
+              const r = await runInboundEmailWorkflow(env, shop, wf, shaped.message, state);
+              details.push({ shop, id: ref.id, workflow: wf, executed: r.executed === true, ...(r.reason ? { reason: r.reason } : {}) });
+              if (!r || r.ok === false) allDone = false;
+            }
+            if (allDone) {
+              await gmailApi(env, `/users/me/messages/${encodeURIComponent(ref.id)}/modify`, {
+                method: 'POST',
+                body: { removeLabelIds: ['UNREAD'] },
+              });
+              processed++;
+            }
+          } catch (e) {
+            console.log(`inbound gmail poll shop=${shop} id=${ref.id} error=${String(e?.message ?? e).slice(0, 160)}`);
+            details.push({ shop, id: ref.id, error: String(e?.message ?? e).slice(0, 160) });
+          }
+        }
+      } catch (e) {
+        console.log(`inbound gmail poll shop=${shop} error=${String(e?.message ?? e).slice(0, 160)}`);
+        details.push({ shop, error: String(e?.message ?? e).slice(0, 160) });
+      }
+    }
+    return { ok: true, listed, processed, details };
+  } catch (e) {
+    console.log(`inbound gmail poll failed err=${String(e?.message ?? e).slice(0, 200)}`);
+    return { ok: false, error: String(e?.message ?? e).slice(0, 200) };
+  }
+}
+
+// ---------------------------------------------------------------------
+// Inbound email entry point (C / D)
+// ---------------------------------------------------------------------
+
+// hmacSha256Base64() and timingSafeEqual() already exist in the
+// stage-1 backend and are reused here.
+
+async function handleInboundEmail(request, env) {
+  if (!env.INBOUND_EMAIL_SECRET) return json({ ok: false, code: 'INBOUND_NOT_CONFIGURED' }, 503);
+  const raw = await request.text();
+  const given = request.headers.get('x-handsoff-signature') || '';
+  const expected = await hmacSha256Base64(env.INBOUND_EMAIL_SECRET, raw);
+  if (!timingSafeEqual(given, expected)) return json({ ok: false, code: 'BAD_SIGNATURE' }, 401);
+  let payload;
+  try {
+    payload = JSON.parse(raw);
+  } catch {
+    return json({ ok: false, code: 'BAD_JSON' }, 400);
+  }
+  const shop = String((payload && payload.shop) || '').toLowerCase();
+  const workflow = String((payload && payload.workflow) || '').toUpperCase();
+  if (!/^[a-z0-9][a-z0-9-]*\.myshopify\.com$/.test(shop) || (workflow !== 'C' && workflow !== 'D')) {
+    return json({ ok: false, code: 'BAD_PAYLOAD' }, 400);
+  }
+  if (!(await checkRateLimit(env.OAUTH_STORE, `inbound:${shop}`, 120, 3600))) {
+    return json({ ok: false, code: 'RATE_LIMITED' }, 429);
+  }
+  try {
+    const message = payload.message && typeof payload.message === 'object' ? payload.message : payload;
+    const result = await runInboundEmailWorkflow(env, shop, workflow, message);
+    if (result && result.code === 'SHOP_NOT_INSTALLED') {
+      return json({ ok: false, code: 'SHOP_NOT_INSTALLED' }, 404);
+    }
+    return json(result, 200);
+  } catch (e) {
+    console.log(`inbound email shop=${shop} wf=${workflow} error=${String(e?.message ?? e).slice(0, 200)}`);
+    return json({ ok: false, code: 'EXECUTION_ERROR', message: String(e?.message ?? e).slice(0, 200) }, 200);
+  }
+}
+
+// ---------------------------------------------------------------------
+// Scheduler — POST /internal/tick
+//
+// The platform has no cron of its own in this architecture; an
+// external timer (cron-job.org, GitHub Actions, a Netlify scheduled
+// function — the timer itself is an ops choice, see the stage-2
+// report) calls this endpoint every few minutes with the
+// X-Tick-Secret header. Each call walks every installed shop, reads
+// its appstate, and runs whatever is due: the token refresher (0),
+// the scheduled automations (F daily legs, G, H, K, L) by their saved
+// schedule, and the delayed checkout-recovery jobs (E). Since stage 4
+// it also polls our own Gmail inbox once for C/D customer mail
+// (pollStoreInbox, isolated from the per-shop runs). Schedules are
+// judged in UTC — appstate stores no shop timezone (the original
+// n8n workflows ran on the merchant's own machine clock; see the
+// stage-2 report).
+// ---------------------------------------------------------------------
+
+const TICK_WORKFLOWS = ['0', 'G', 'H', 'K', 'L'];
+
+async function runTickForShop(env, shop, now) {
+  const installed = await hasInstallRecord(env.OAUTH_STORE, shop);
+  if (!installed) return { shop, skipped: 'not-installed' };
+  const state = await loadAppState(env.OAUTH_STORE, shop);
+  const tickState = (await readTickState(env, shop)).runs;
+  const ran = {};
+  const due = async (id, isDue) => {
+    if (!automationEnabled(state, id)) return false;
+    return isDue(tickState[id]);
+  };
+  try {
+    if (await due('0', (last) => scheduleDue(scheduleOf(state, '0'), last, now))) {
+      ran['0'] = await executeTokenRefresher(env, shop, state);
+      await markTickRun(env, shop, '0', now);
+    }
+    // Workflow F: the daily review-invite and reminder legs run daily
+    // while F is on; the weekly summary leg follows F's saved
+    // schedule (Weekly Mon/Fri).
+    if (automationEnabled(state, 'F')) {
+      if (dailyDue(tickState['F:invites'], now)) {
+        ran['F:invites'] = await executeReviewInvites(env, shop, state, now);
+        await markTickRun(env, shop, 'F:invites', now);
+      }
+      if (dailyDue(tickState['F:reminders'], now)) {
+        ran['F:reminders'] = await executeReviewReminders(env, shop, state, now);
+        await markTickRun(env, shop, 'F:reminders', now);
+      }
+      if (scheduleDue(scheduleOf(state, 'F'), tickState['F:summary'], now)) {
+        ran['F:summary'] = await executeReviewWeeklySummary(env, shop, state, now);
+        await markTickRun(env, shop, 'F:summary', now);
+      }
+    }
+    for (const id of TICK_WORKFLOWS.slice(1)) {
+      if (await due(id, (last) => scheduleDue(scheduleOf(state, id), last, now))) {
+        if (id === 'G') ran.G = await executeInventoryAlert(env, shop, state);
+        else if (id === 'H') ran.H = await executeWeeklyReport(env, shop, state, now);
+        else if (id === 'K') ran.K = await executeWeeklyAcquisition(env, shop, state, now);
+        else if (id === 'L') ran.L = await executeCustomerRetention(env, shop, state, now);
+        await markTickRun(env, shop, id, now);
+      }
+    }
+    if (automationEnabled(state, 'E') || true) {
+      // processCheckoutJobs itself drops jobs when E is off; it is
+      // always safe to advance the queue.
+      const jobs = await processCheckoutJobs(env, shop, state, now);
+      if (jobs.processed > 0) ran.E = jobs;
+    }
+  } catch (e) {
+    console.log(`tick shop=${shop} error=${String(e?.message ?? e).slice(0, 200)}`);
+    return { shop, error: String(e?.message ?? e).slice(0, 200), ran };
+  }
+  return { shop, ran };
+}
+
+async function handleTick(request, env) {
+  if (!env.TICK_SECRET) return json({ ok: false, code: 'TICK_NOT_CONFIGURED' }, 503);
+  const given = request.headers.get('x-tick-secret') || '';
+  if (!timingSafeEqual(given, env.TICK_SECRET)) return json({ ok: false, code: 'BAD_TICK_SECRET' }, 401);
+  let body = {};
+  try {
+    body = (await readJson(request)) || {};
+  } catch {
+    body = {};
+  }
+  const now = Number.isFinite(body.now) ? Number(body.now) : Date.now();
+  const shops = await listInstalledShops(env);
+  const results = [];
+  for (const shop of shops) {
+    results.push(await runTickForShop(env, shop, now));
+  }
+  // Stage 4: poll our own Gmail inbox for C/D customer mail. Fully
+  // isolated from the per-shop runs above: not configured -> skipped,
+  // any failure is reported here and never fails the tick.
+  let inboundMail;
+  try {
+    inboundMail = await pollStoreInbox(env);
+  } catch (e) {
+    inboundMail = { ok: false, error: String(e?.message ?? e).slice(0, 200) };
+  }
+  return json({ ok: true, now, shops: results.length, results, inboundMail }, 200);
+}
+
 export async function handleFetch(request, env) {
   try {
     const url = new URL(request.url);
@@ -1068,6 +5709,24 @@ export async function handleFetch(request, env) {
         }
       }
       return res;
+    }
+    if (method === 'POST' && pathname === '/webhooks/products-create') {
+      return handleExecutionWebhook(request, env, 'products/create');
+    }
+    if (method === 'POST' && pathname === '/webhooks/orders-create') {
+      return handleExecutionWebhook(request, env, 'orders/create');
+    }
+    if (method === 'POST' && pathname === '/webhooks/checkouts-create') {
+      return handleExecutionWebhook(request, env, 'checkouts/create');
+    }
+    if (method === 'POST' && pathname === '/internal/tick') {
+      return handleTick(request, env);
+    }
+    if (method === 'POST' && pathname === '/api/app/listing-ingest') {
+      return handleListingIngest(request, env);
+    }
+    if (method === 'POST' && pathname === '/webhooks/inbound-email') {
+      return handleInboundEmail(request, env);
     }
     if (method === 'POST' && pathname.startsWith('/webhooks/gdpr/')) {
       return handleShopifyWebhook(request, env);
@@ -1122,6 +5781,29 @@ export default async (req) => {
     SHOPIFY_CLIENT_ID: process.env.SHOPIFY_CLIENT_ID,
     SHOPIFY_CLIENT_SECRET: process.env.SHOPIFY_CLIENT_SECRET,
     SHOPIFY_CLIENT_SECRET_PREVIOUS: process.env.SHOPIFY_CLIENT_SECRET_PREVIOUS,
+    // Cloud execution (2026-12-23): AI provider keys for automation A
+    // and the outbound mail provider for A/J alerts. All optional —
+    // without them A falls back to templates and mail is log-only.
+    ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+    GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+    HANDSOFF_CLAUDE_MODEL: process.env.HANDSOFF_CLAUDE_MODEL,
+    HANDSOFF_GEMINI_MODEL: process.env.HANDSOFF_GEMINI_MODEL,
+    RESEND_API_KEY: process.env.RESEND_API_KEY,
+    SENDGRID_API_KEY: process.env.SENDGRID_API_KEY,
+    MAIL_FROM: process.env.MAIL_FROM,
+    // Stage 4 (2026-12-23): our own Gmail mailbox over OAuth2 — the
+    // Gmail API sends for sendMail and receives for C/D polling.
+    // GMAIL_REFRESH_TOKEN is the long-lived token; access tokens are
+    // exchanged and cached in code. All optional; unset means mail
+    // falls back (Resend/SendGrid/log-only) and C/D polling skips.
+    MAIL_USER: process.env.MAIL_USER,
+    GMAIL_CLIENT_ID: process.env.GMAIL_CLIENT_ID,
+    GMAIL_CLIENT_SECRET: process.env.GMAIL_CLIENT_SECRET,
+    GMAIL_REFRESH_TOKEN: process.env.GMAIL_REFRESH_TOKEN,
+    MAIL_FROM_NAME: process.env.MAIL_FROM_NAME,
+    // Stage 2 (2026-12-23): scheduler + inbound-email entry secrets.
+    TICK_SECRET: process.env.TICK_SECRET,
+    INBOUND_EMAIL_SECRET: process.env.INBOUND_EMAIL_SECRET,
     OAUTH_STORE: openBlobsStore(),
   };
   return handleFetch(req, env);
