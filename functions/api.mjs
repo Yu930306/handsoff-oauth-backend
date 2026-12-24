@@ -692,7 +692,8 @@ function embeddedAppPage({ shop, clientId }) {
       `function show(id){var views=['view-loading','view-error','view-app'];for(var i=0;i<views.length;i++)$(views[i]).hidden=views[i]!==id;}` +
       `function fillSelect(sel,values,current){sel.innerHTML='';values.forEach(function(v){var val=Array.isArray(v)?v[0]:v;var lab=Array.isArray(v)?v[1]:v;var o=document.createElement('option');o.value=val;o.textContent=lab;if(val===current)o.selected=true;sel.appendChild(o);});}` +
       `function render(s){state=s;var su=s.setup;$('f-email').value=su.notifyEmail||'';$('f-provider').value=su.aiProvider||'templates';$('f-category').value=su.category||'';fillSelect($('f-lang'),LANGS,su.contentLanguage||'en');$('setup-hint').textContent=su.complete?'Your setup is saved. You can change it any time.':'Finish these four settings so your automations know where to send results and how to write.';var list=$('auto-list');list.innerHTML='';s.automations.forEach(function(a){list.appendChild(autoRow(a));});}` +
-      `function autoRow(a){var row=document.createElement('div');row.className='row';var head=document.createElement('div');head.className='row-head';var main=document.createElement('div');var title=document.createElement('div');title.className='row-title';title.textContent=a.name;var pill=document.createElement('span');pill.className='pill'+(a.enabled?' on':'');pill.textContent=a.enabled?'On':'Off';title.appendChild(pill);main.appendChild(title);var desc=document.createElement('div');desc.className='muted';desc.textContent=a.desc||'';main.appendChild(desc);var meta=document.createElement('div');meta.className='muted small';meta.textContent=a.kind==='event'?'Runs automatically when the event happens':'Runs: '+a.schedule;if(a.notes)meta.textContent+=' · '+a.notes;main.appendChild(meta);if(a.configMissing&&a.configMissing.length){var warn=document.createElement('div');warn.className='small warn';warn.textContent='Needs setup first: a discount percent. Open Edit to set it — this automation cannot be turned on until then.';main.appendChild(warn);}head.appendChild(main);var actions=document.createElement('div');actions.className='actions';var tog=document.createElement('button');tog.type='button';tog.textContent=a.enabled?'Turn off':'Turn on';tog.addEventListener('click',function(){act({action:'toggle',id:a.id,enabled:!a.enabled});});actions.appendChild(tog);var ed=document.createElement('button');ed.type='button';ed.textContent='Edit';actions.appendChild(ed);head.appendChild(actions);row.appendChild(head);var editor=document.createElement('div');editor.className='editor';editor.hidden=true;ed.addEventListener('click',function(){editor.hidden=!editor.hidden;});buildEditor(editor,a);row.appendChild(editor);return row;}` +
+      `function autoRow(a){var row=document.createElement('div');row.className='row';var head=document.createElement('div');head.className='row-head';var main=document.createElement('div');var title=document.createElement('div');title.className='row-title';title.textContent=a.name;var pill=document.createElement('span');pill.className='pill'+(a.enabled?' on':'');pill.textContent=a.enabled?'On':'Off';title.appendChild(pill);main.appendChild(title);var desc=document.createElement('div');desc.className='muted';desc.textContent=a.desc||'';main.appendChild(desc);var meta=document.createElement('div');meta.className='muted small';meta.textContent=a.kind==='event'?'Runs automatically when the event happens':'Runs: '+a.schedule;if(a.notes)meta.textContent+=' · '+a.notes;main.appendChild(meta);if(a.configMissing&&a.configMissing.length){var warn=document.createElement('div');warn.className='small warn';warn.textContent='Needs setup first: a discount percent. Open Edit to set it — this automation cannot be turned on until then.';main.appendChild(warn);}head.appendChild(main);var actions=document.createElement('div');actions.className='actions';var tog=document.createElement('button');tog.type='button';tog.textContent=a.enabled?'Turn off':'Turn on';tog.addEventListener('click',function(){act({action:'toggle',id:a.id,enabled:!a.enabled});});actions.appendChild(tog);var ed=document.createElement('button');ed.type='button';ed.textContent='Edit';actions.appendChild(ed);head.appendChild(actions);row.appendChild(head);var editor=document.createElement('div');editor.className='editor';editor.hidden=true;ed.addEventListener('click',function(){editor.hidden=!editor.hidden;});buildEditor(editor,a);row.appendChild(editor);if(a.builtin&&a.id==='B'){row.appendChild(buildBPanel(a));}return row;}` +
+      `function buildBPanel(a){var panel=document.createElement('div');panel.className='editor';var h=document.createElement('div');h.className='row-title';h.textContent='Create a listing from photos';panel.appendChild(h);var hint=document.createElement('div');hint.className='muted small';hint.textContent='Fill in the product facts, attach 1-12 photos, and HandsOff creates the product in your store with title, description, tags and price.';panel.appendChild(hint);function field(label,id,type,ph){var lb=document.createElement('label');lb.textContent=label;panel.appendChild(lb);var inp=document.createElement('input');inp.type=type;inp.id=id;if(ph)inp.placeholder=ph;panel.appendChild(inp);return inp;}var tIn=field('Product title','b-title','text','e.g. Ceramic Mug');var pIn=field('Price (USD)','b-price','number','e.g. 19.99');var tagIn=field('Tags (comma separated)','b-tags','text','e.g. mug, ceramic, gift');var sIn=field('Selling scenario','b-scenario','text','e.g. Everyday home use');var dIn=field('Description (optional)','b-desc','text','');var mIn=field('Material (optional)','b-material','text','');var lb2=document.createElement('label');lb2.textContent='Photos';panel.appendChild(lb2);var fIn=document.createElement('input');fIn.type='file';fIn.id='b-files';fIn.accept='image/*';fIn.multiple=true;panel.appendChild(fIn);var btn=document.createElement('button');btn.type='button';btn.className='primary';btn.textContent='Create listing';btn.style.marginTop='12px';panel.appendChild(btn);var out=document.createElement('div');out.className='small';out.style.marginTop='8px';panel.appendChild(out);btn.addEventListener('click',async function(){var files=fIn.files;var title=tIn.value.trim();var tags=tagIn.value.split(',').map(function(x){return x.trim();}).filter(function(x){return x;});var scenario=sIn.value.trim();if(!a.enabled){out.textContent='Turn B on first, then create the listing.';return;}if(!title||!scenario||!tags.length){out.textContent='Title, tags and scenario are required.';return;}if(!files||!files.length){out.textContent='Add at least one photo.';return;}btn.disabled=true;out.textContent='Creating the listing - this can take up to a minute...';try{var images=[];for(var i=0;i<files.length;i++){var f=files[i];var dataUrl=await new Promise(function(res,rej){var r=new FileReader();r.onload=function(){res(r.result);};r.onerror=rej;r.readAsDataURL(f);});var b64=String(dataUrl).split(',')[1]||'';images.push({filename:f.name,contentType:f.type||'image/jpeg',data:b64});}var body={title:title,price:pIn.value?Number(pIn.value):null,tags:tags,scenario:scenario,description:dIn.value.trim()||null,material:mIn.value.trim()||null,images:images};var token=await getToken(false);if(!token)throw new Error('no session token');var ctl=new AbortController();var to=setTimeout(function(){ctl.abort();},90000);var res=await fetch('/api/app/listing-ingest',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(body),signal:ctl.signal});clearTimeout(to);var j=null;try{j=await res.json();}catch(_){}if(j&&j.status==='success'){out.textContent='Done - the product was created in your store. Title: '+(j.title||title)+' - Price: '+(j.price!=null?j.price:'')+' - Images: '+(j.image_count!=null?j.image_count:images.length);}else if(j){out.textContent='Not created ('+(j.failure_stage||'error')+'): '+(j.failure_reason||'unknown error');}else{out.textContent='The server returned no result (HTTP '+res.status+'). Check your notification email for a failure alert.';}}catch(e){out.textContent='Failed: '+(e&&e.message?e.message:String(e));}btn.disabled=false;});return panel;}` +
       `function buildEditor(editor,a){if(!a.builtin){var nl=document.createElement('label');nl.textContent='Name';var ni=document.createElement('input');ni.type='text';ni.maxLength=80;ni.value=a.name;ni.id='e-name-'+a.id;editor.appendChild(nl);editor.appendChild(ni);var dl=document.createElement('label');dl.textContent='What it does';var di=document.createElement('input');di.type='text';di.maxLength=300;di.value=a.desc||'';di.id='e-desc-'+a.id;editor.appendChild(dl);editor.appendChild(di);}` +
       `if(a.schedules&&a.schedules.length){var sl=document.createElement('label');sl.textContent='Runs';var ss=document.createElement('select');ss.id='e-schedule-'+a.id;fillSelect(ss,a.schedules,a.schedule);editor.appendChild(sl);editor.appendChild(ss);}` +
       `if(a.builtin&&(a.id==='C'||a.id==='D')){var mn=document.createElement('div');mn.className='small';if(a.inboundEmail){var mh=document.createElement('div');mh.className='row-title';mh.textContent='How customer email reaches this automation';mn.appendChild(mh);var ma=document.createElement('div');ma.style.fontWeight='600';ma.style.margin='4px 0';ma.textContent=a.inboundEmail;mn.appendChild(ma);var mt=document.createElement('div');mt.className='muted';mt.textContent=a.id==='C'?'Forward mail from your support inbox to this address, or use it as your public support address. Customer emails sent here are triaged automatically, and a draft reply is sent to your notification email for approval. Nothing is sent to customers without you.':'Forward mail from your support inbox to this address, or use it as your public support address. Customer emails sent here are checked against the order in Shopify, and a draft reply is sent to your notification email for approval. Nothing is sent to customers without you.';mn.appendChild(mt);}else{mn.className='muted small';mn.textContent='Email receiving is not switched on for this app yet, so this automation cannot pick up customer email.';}editor.appendChild(mn);}` +
@@ -2701,6 +2702,33 @@ function seamNum(state, key, fallback) {
   return Number.isFinite(n) ? n : fallback;
 }
 
+// Resolve the store's display name for outbound email (H report header,
+// F review emails, L repurchase sign-off). The wizard-era 'storeName'
+// seam stays as an explicit override (the H/L editors expose it), but
+// when the merchant never set it the name comes from Shopify itself —
+// the previous hard-coded demo fallback ('Atlas Apparel Demo') leaked
+// into live mail for every app-line shop (found in self-test
+// 2026-12-25). Cached per shop for 7 days; last resort is a humanized
+// subdomain.
+const SHOP_NAME_QUERY = 'query ShopName { shop { name } }';
+async function resolveStoreName(env, shop, state) {
+  const seam = seamStr(state, 'storeName', '');
+  if (seam) return seam;
+  try {
+    const cached = await env.OAUTH_STORE.get(`storename:${shop}`);
+    if (typeof cached === 'string' && cached.trim()) return cached;
+  } catch { /* cache is best-effort */ }
+  try {
+    const resp = await shopifyGraphQL(env, shop, SHOP_NAME_QUERY);
+    const name = resp && resp.data && resp.data.shop && resp.data.shop.name;
+    if (typeof name === 'string' && name.trim()) {
+      try { await env.OAUTH_STORE.put(`storename:${shop}`, name, { expirationTtl: 7 * 24 * 3600 }); } catch { /* best-effort */ }
+      return name;
+    }
+  } catch { /* fall through to the subdomain */ }
+  return shop.replace(/\.myshopify\.com$/, '').split('-').map((w) => (w ? w[0].toUpperCase() + w.slice(1) : w)).join(' ');
+}
+
 // ---------------------------------------------------------------------
 // Scheduler due logic. Schedules are evaluated in UTC (the appstate
 // carries no per-shop timezone; the n8n originals ran on the merchant's
@@ -2818,8 +2846,11 @@ function computeLowStock(inv, threshold) {
     const product = e.node || {};
     for (const v of (product.variants?.edges || [])) {
       const variant = v.node || {};
-      const sku = variant.sku || '';
-      if (!sku) continue;
+      // Cloud fix (2026-12-25): the source workflow skipped SKU-less
+      // variants entirely, so a shop whose products carry no SKU (the
+      // common case for hand-created products) could never trigger a
+      // low-stock alert. Keep them, labelled '(no SKU)'.
+      const sku = variant.sku || '(no SKU)';
       const stock = variant.inventoryQuantity ?? 0;
       if (stock < threshold) {
         low_stock.push({ sku, product_title: product.title || '', variant_title: variant.title || '', vendor: product.vendor || '', stock_on_hand: stock });
@@ -3024,7 +3055,7 @@ function buildPerformanceReportFromTemplate(input, metrics, settings) {
 }
 
 async function executeWeeklyReport(env, shop, state, now) {
-  const settings = { report_email: notifyEmailOf(state), store_name: seamStr(state, 'storeName', 'Atlas Apparel Demo') };
+  const settings = { report_email: notifyEmailOf(state), store_name: await resolveStoreName(env, shop, state) };
   const iso = (t) => new Date(t).toISOString();
   const lastResp = await shopifyGraphQL(env, shop, ORDERS_LAST_WEEK_QUERY, { q: 'created_at:>' + iso(now - 7 * 24 * 60 * 60 * 1000) });
   const prevResp = await shopifyGraphQL(env, shop, ORDERS_PREV_WEEK_QUERY, { q: 'created_at:>' + iso(now - 14 * 24 * 60 * 60 * 1000) + ' AND created_at:<' + iso(now - 7 * 24 * 60 * 60 * 1000) });
@@ -3126,9 +3157,9 @@ function reviewFormBase(state) {
   return seamStr(state, 'reviewFormUrl', 'REPLACE-WITH-YOUR-REVIEW-FORM-URL');
 }
 
-function reviewEmailText(item, state) {
+function reviewEmailText(item, state, storeNameOverride) {
   const form = reviewFormBase(state);
-  const storeName = seamStr(state, 'storeName', 'Atlas Apparel Demo');
+  const storeName = storeNameOverride || seamStr(state, 'storeName', 'Atlas Apparel Demo');
   return (
     'Hi ' + (item.customer_name || 'there') + ',\n\n' +
     (item.trigger === 'delivered'
@@ -3162,11 +3193,12 @@ async function executeReviewInvites(env, shop, state, now) {
     if (Array.isArray(f)) e.node.fulfillments = { edges: f.map((x) => ({ node: x })) };
   }
   const list = buildReviewList(adapted, now, seamStr(state, 'reviewAfterDeliveryDays', '__REVIEW_AFTER_DELIVERY_DAYS__'), seamStr(state, 'reviewDays', '__REVIEW_DAYS__'));
+  const storeName = await resolveStoreName(env, shop, state);
   let sent = 0;
   let failed = 0;
   for (const item of list) {
     if (item.no_orders) continue;
-    const res = await sendMail(env, { to: item.customer_email, subject: reviewEmailSubject(item), text: reviewEmailText(item, state) });
+    const res = await sendMail(env, { to: item.customer_email, subject: reviewEmailSubject(item), text: reviewEmailText(item, state, storeName) });
     if (res.ok) {
       sent++;
     } else {
@@ -3220,9 +3252,9 @@ function buildReminderList(rows, now, reminderDaysSetting) {
   return due;
 }
 
-function reviewReminderText(item, state) {
+function reviewReminderText(item, state, storeNameOverride) {
   const form = reviewFormBase(state);
-  const storeName = seamStr(state, 'storeName', 'Atlas Apparel Demo');
+  const storeName = storeNameOverride || seamStr(state, 'storeName', 'Atlas Apparel Demo');
   return (
     'Hi ' + (item.customer_name || 'there') + ',\n\n' +
     'A few days ago we asked how your order ' + item.order_number + ' is holding up — just one quick nudge in case it slipped past you.\n\n' +
@@ -3246,6 +3278,7 @@ async function executeReviewReminders(env, shop, state, now) {
   const due = buildReminderList(rows, now, seamStr(state, 'reviewReminderDays', '__REVIEW_REMINDER_DAYS__'));
   if (due.length === 0) return { executed: true, reminders: 0 };
   const check = typeof env.HANDSOFF_REVIEW_REPLY_CHECK === 'function' ? env.HANDSOFF_REVIEW_REPLY_CHECK : null;
+  const storeName = await resolveStoreName(env, shop, state);
   let sent = 0;
   let skipped = 0;
   for (const item of due) {
@@ -3254,7 +3287,7 @@ async function executeReviewReminders(env, shop, state, now) {
     const res = await sendMail(env, {
       to: item.customer_email,
       subject: 'Quick nudge — how is your ' + (item.product_titles ? item.product_titles.split(',')[0] : 'order') + '?',
-      text: reviewReminderText(item, state),
+      text: reviewReminderText(item, state, storeName),
     });
     await appendSentLog(env, shop, 'F', {
       timestamp: new Date(now).toISOString(),
@@ -3447,10 +3480,10 @@ function buildRetentionList(item) {
   });
 }
 
-function retentionFacts(row, state) {
+function retentionFacts(row, state, storeNameOverride) {
   return {
     ...row,
-    store_name: seamStr(state, 'storeName', 'PASTE-YOUR-STORE-NAME-HERE'),
+    store_name: storeNameOverride || seamStr(state, 'storeName', 'PASTE-YOUR-STORE-NAME-HERE'),
     offer_text: seamStr(state, 'offerText', 'PASTE-YOUR-REAL-OFFER-HERE-OR-LEAVE-EMPTY'),
   };
 }
@@ -3548,11 +3581,12 @@ async function executeCustomerRetention(env, shop, state, now) {
   const resp = await shopifyGraphQL(env, shop, RETENTION_ORDERS_QUERY, { q });
   if (!resp) return { executed: false, reason: 'orders-lookup-failed' };
   const rows = buildRetentionList(resp);
+  const storeName = await resolveStoreName(env, shop, state);
   let emailed = 0;
   let vipTagged = 0;
   let skipped = 0;
   for (const row of rows) {
-    const facts = retentionFacts(row, state);
+    const facts = retentionFacts(row, state, storeName);
     if (facts.repurchased || facts.no_orders) { skipped++; continue; }
     const draft = await aiOrTemplate(
       env,
