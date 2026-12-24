@@ -1459,20 +1459,31 @@ async function getGmailAccessToken(env, forceRefresh = false) {
     refresh_token: creds.refreshToken,
     grant_type: 'refresh_token',
   });
-  const res = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: form,
-  });
-  const data = await res.json().catch(() => null);
-  if (!res.ok || !data || !data.access_token) {
-    throw new Error(`Gmail token exchange failed: status ${res.status}`);
+  // One retry: a single transient 400 from Google's token endpoint
+  // killed a live New Order Alert on 2026-12-24 22:43 (the same call
+  // succeeded minutes before and after). Google's error body is kept
+  // in the thrown message — status alone made that failure blind.
+  let lastStatus = 0;
+  let lastError = '';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt > 0) await new Promise((r) => setTimeout(r, 800));
+    const res = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: form,
+    });
+    const data = await res.json().catch(() => null);
+    if (res.ok && data && data.access_token) {
+      gmailTokenCache.key = creds.refreshToken;
+      gmailTokenCache.token = data.access_token;
+      // One minute of safety margin under the stated lifetime.
+      gmailTokenCache.expiresAt = Date.now() + Math.max(120, Number(data.expires_in) || 3600) * 1000 - 60000;
+      return gmailTokenCache.token;
+    }
+    lastStatus = res.status;
+    lastError = data && data.error ? String(data.error).slice(0, 80) : '';
   }
-  gmailTokenCache.key = creds.refreshToken;
-  gmailTokenCache.token = data.access_token;
-  // One minute of safety margin under the stated lifetime.
-  gmailTokenCache.expiresAt = Date.now() + Math.max(120, Number(data.expires_in) || 3600) * 1000 - 60000;
-  return gmailTokenCache.token;
+  throw new Error(`Gmail token exchange failed: status ${lastStatus}${lastError ? ` error=${lastError}` : ''}`);
 }
 
 // One Gmail API call with a bearer token; a 401 forces one token
