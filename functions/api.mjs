@@ -1882,12 +1882,17 @@ function buildDescriptionFromTemplate(product, categoryKey, fallbackInput) {
 
   let refused = false;
   let refusal_reason = '';
+  // Refuse only when there is literally nothing to write from (no title).
+  // Until 2026-12-24 this also refused when the product had no material
+  // and no tags — but a bare title-only product is exactly what a merchant
+  // (and the app reviewer) creates in the admin, and the generator below
+  // already writes a purely generic, fact-free description from
+  // title + type + vendor in that case (the same output it produces when
+  // a product carries a stray non-sp: tag). The old gate made Auto
+  // Product Description silently no-op on bare products.
   if (!title) {
     refused = true;
     refusal_reason = 'no product title to write from';
-  } else if (!material && tags.length === 0) {
-    refused = true;
-    refusal_reason = 'no selling points or material facts to write from';
   }
 
   const openings = [
