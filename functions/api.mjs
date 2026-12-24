@@ -1440,15 +1440,57 @@ function gmailCredentials(env) {
     : null;
 }
 
+// The refresh token can also live in OAUTH_STORE, written there by
+// this backend's own Google OAuth flow (/auth/google/start ->
+// /auth/google/callback, below). That path never involves a human
+// copying the token — which is exactly where the 2026-12-24 manual
+// setup went wrong twice: tokens minted in OAuth Playground were
+// rejected with invalid_grant at use time, and the failure only
+// surfaced on a real send. Env wins when fully set; the stored token
+// is the fallback.
+const GMAIL_TOKEN_KV_KEY = 'gmail:refresh-token';
+
+export async function loadStoredGmailRefreshToken(env) {
+  try {
+    const raw = await env.OAUTH_STORE.get(GMAIL_TOKEN_KV_KEY);
+    if (!raw) return null;
+    const rec = JSON.parse(raw);
+    if (!rec || !rec.enc) return null;
+    const token = await decryptToken(await encKeyB64(env), rec.enc);
+    return token || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveStoredGmailRefreshToken(env, refreshToken) {
+  const enc = await encryptToken(await encKeyB64(env), refreshToken);
+  await env.OAUTH_STORE.put(GMAIL_TOKEN_KV_KEY, JSON.stringify({ enc, savedAt: Date.now() }));
+}
+
+// Full credential resolution: the env set, or the env client fields
+// plus the OAUTH_STORE refresh token. Async because of the store read.
+export async function resolveGmailCredentials(env) {
+  const base = gmailCredentials(env);
+  if (base) return { ...base, source: 'env' };
+  const user = typeof env.MAIL_USER === 'string' ? env.MAIL_USER.trim() : '';
+  const clientId = typeof env.GMAIL_CLIENT_ID === 'string' ? env.GMAIL_CLIENT_ID.trim() : '';
+  const clientSecret = typeof env.GMAIL_CLIENT_SECRET === 'string' ? env.GMAIL_CLIENT_SECRET.trim() : '';
+  if (!user || !clientId || !clientSecret) return null;
+  const refreshToken = await loadStoredGmailRefreshToken(env);
+  if (!refreshToken) return null;
+  return { user, clientId, clientSecret, refreshToken, source: 'store' };
+}
+
 // Access-token cache: one mailbox, one entry. Keyed by the refresh
 // token itself so a different env (tests, a rotated token) can never
 // be served a token minted for another credential set.
 const gmailTokenCache = { key: null, token: null, expiresAt: 0 };
 
 async function getGmailAccessToken(env, forceRefresh = false) {
-  const creds = gmailCredentials(env);
+  const creds = await resolveGmailCredentials(env);
   if (!creds) {
-    throw new Error('Gmail is not configured (MAIL_USER / GMAIL_CLIENT_ID / GMAIL_CLIENT_SECRET / GMAIL_REFRESH_TOKEN).');
+    throw new Error('Gmail is not configured (MAIL_USER / GMAIL_CLIENT_ID / GMAIL_CLIENT_SECRET plus a refresh token in env or in the backend store).');
   }
   if (!forceRefresh && gmailTokenCache.key === creds.refreshToken && gmailTokenCache.token && gmailTokenCache.expiresAt > Date.now()) {
     return gmailTokenCache.token;
@@ -1519,8 +1561,7 @@ function encodeMailHeaderValue(value) {
 // the RFC822 message is built here and carried base64url-encoded in
 // the `raw` field, as the API requires. From is MAIL_USER, displayed
 // as env.MAIL_FROM_NAME when set.
-async function sendMailViaGmailApi(env, { to, subject, text }) {
-  const creds = gmailCredentials(env);
+async function sendMailViaGmailApi(env, creds, { to, subject, text }) {
   const fromName = typeof env.MAIL_FROM_NAME === 'string' ? env.MAIL_FROM_NAME.trim() : '';
   const from = fromName ? `${encodeMailHeaderValue(fromName)} <${creds.user}>` : creds.user;
   const bodyB64 = Buffer.from(String(text ?? ''), 'utf8').toString('base64').replace(/(.{76})/g, '$1\r\n');
@@ -1556,10 +1597,10 @@ export async function sendMail(env, { to, subject, text }) {
     await env.MAIL_SEND({ to, subject, text });
     return { ok: true, transport: 'injected' };
   }
-  const creds = gmailCredentials(env);
+  const creds = await resolveGmailCredentials(env);
   if (creds) {
     try {
-      await sendMailViaGmailApi(env, { to, subject, text });
+      await sendMailViaGmailApi(env, creds, { to, subject, text });
       return { ok: true, transport: 'gmail-api' };
     } catch (e) {
       console.log(`mail gmail-api failed err=${String(e?.message ?? e).slice(0, 200)}`);
@@ -5510,7 +5551,7 @@ async function runInboundEmailWorkflow(env, shop, workflow, message, knownState)
 // D both off are not even listed; a message whose dispatch errors
 // stays unread and is retried on a later tick.
 export async function pollStoreInbox(env) {
-  const creds = gmailCredentials(env);
+  const creds = await resolveGmailCredentials(env);
   if (!creds) return { skipped: 'mail-not-configured' };
   const details = [];
   let listed = 0;
@@ -5710,6 +5751,131 @@ async function handleTick(request, env) {
 
 const PRIVACY_HTML = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>HandsOff \u2014 Privacy Policy</title>\n<style>\n  body { font-family: -apple-system, \"Segoe UI\", Roboto, Helvetica, Arial, sans-serif; max-width: 760px; margin: 40px auto; padding: 0 20px; color: #1a1a1a; line-height: 1.6; }\n  h1 { font-size: 26px; } h2 { font-size: 18px; margin-top: 28px; }\n  p, li { font-size: 15px; }\n</style>\n</head>\n<body>\n<h1>HandsOff \u2014 Privacy Policy</h1>\n<p>Last updated: December 24, 2026</p>\n\n<p>HandsOff is a Shopify store-automation service. This policy explains what data the HandsOff backend accesses through Google APIs, why, and how it is handled.</p>\n\n<h2>What we access</h2>\n<p>The HandsOff backend connects to a single Gmail mailbox operated by HandsOff itself (the service operator's mailbox). Using the Gmail API with the <em>gmail.modify</em> scope, the backend:</p>\n<ul>\n  <li>Sends store-automation emails from that mailbox \u2014 for example order alerts to store owners, abandoned-checkout recovery messages, review invitations, and supplier notices.</li>\n  <li>Reads incoming messages addressed to per-store addresses of that same mailbox (for example <em>mailbox+store-shopname@gmail.com</em>), so customer-service automations can process replies sent to a store's address. Messages addressed to other recipients are not processed.</li>\n  <li>Marks processed messages as read.</li>\n</ul>\n\n<h2>What we do not do</h2>\n<ul>\n  <li>We do not access any Gmail account other than the service operator's own mailbox.</li>\n  <li>We do not sell, rent, or share message content or email addresses with third parties for advertising.</li>\n  <li>We do not use Gmail data to train advertising or general-purpose AI models.</li>\n  <li>HandsOff's use of information received from Google APIs adheres to the Google API Services User Data Policy, including the Limited Use requirements.</li>\n</ul>\n\n<h2>Storage and retention</h2>\n<p>Email content is processed in memory to run the automations and is not stored permanently, except for short-lived processing records (such as message IDs used to prevent duplicate handling), which are retained only as long as needed for the automations to work. OAuth credentials for the operator mailbox are stored encrypted on our backend infrastructure.</p>\n\n<h2>Revocation and contact</h2>\n<p>Access can be revoked at any time from the Google account's third-party access page (myaccount.google.com/permissions). Questions about this policy: jesusyhy@gmail.com.</p>\n</body>\n</html>\n";
 
+// ---------------------------------------------------------------------
+// Operator Gmail OAuth — server-side consent flow (2026-12-25).
+// /auth/google/start -> Google consent -> /auth/google/callback
+// exchanges the code with THIS backend's own client id/secret and
+// stores the refresh token encrypted in OAUTH_STORE, so the token is
+// guaranteed bound to the credentials the mail channel actually uses
+// and no human ever copies it. The callback self-tests the stored
+// credential with a live exchange + profile read before reporting
+// success. /auth/google/status is the same live check as JSON, gated
+// by the tick secret so it can be probed without a browser.
+// ---------------------------------------------------------------------
+
+const GMAIL_OAUTH_STATE_KEY = 'gmail:oauth-state';
+const GMAIL_OAUTH_SCOPE = 'https://www.googleapis.com/auth/gmail.modify';
+
+function googleOAuthConfigured(env) {
+  return Boolean(
+    typeof env.GMAIL_CLIENT_ID === 'string' && env.GMAIL_CLIENT_ID.trim() &&
+    typeof env.GMAIL_CLIENT_SECRET === 'string' && env.GMAIL_CLIENT_SECRET.trim(),
+  );
+}
+
+async function handleGoogleStart(request, env, origin) {
+  if (!googleOAuthConfigured(env)) {
+    return new Response('Gmail OAuth client is not configured on this backend (GMAIL_CLIENT_ID / GMAIL_CLIENT_SECRET missing).', {
+      status: 500,
+      headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+    });
+  }
+  const state = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString('hex');
+  await env.OAUTH_STORE.put(GMAIL_OAUTH_STATE_KEY, JSON.stringify({ state, createdAt: Date.now() }));
+  const params = new URLSearchParams({
+    client_id: env.GMAIL_CLIENT_ID.trim(),
+    redirect_uri: `${origin}/auth/google/callback`,
+    response_type: 'code',
+    scope: GMAIL_OAUTH_SCOPE,
+    access_type: 'offline',
+    prompt: 'consent',
+    state,
+  });
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: `https://accounts.google.com/o/oauth2/v2/auth?${params}`,
+      'Set-Cookie': `ho_gmail_state=${state}; HttpOnly; Secure; SameSite=Lax; Path=/auth/google; Max-Age=600`,
+    },
+  });
+}
+
+async function handleGoogleCallback(request, env, origin) {
+  const page = (title, body) => new Response(
+    `<!DOCTYPE html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n<title>${title}</title>\n</head>\n<body style="font-family:sans-serif;max-width:640px;margin:40px auto;padding:0 20px;line-height:1.6">\n<h1>${title}</h1>\n${body}\n</body>\n</html>\n`,
+    { headers: { 'Content-Type': 'text/html; charset=utf-8' } },
+  );
+  const url = new URL(request.url);
+  const googleError = url.searchParams.get('error');
+  if (googleError) return page('Gmail connection failed', `<p>Google returned: ${escapeHtml(googleError)}</p>`);
+  const code = url.searchParams.get('code');
+  const state = url.searchParams.get('state');
+  if (!code || !state) return page('Gmail connection failed', '<p>Missing code or state. Start again from /auth/google/start.</p>');
+  let saved = null;
+  try {
+    saved = JSON.parse(await env.OAUTH_STORE.get(GMAIL_OAUTH_STATE_KEY));
+  } catch {
+    saved = null;
+  }
+  const cookieState = (request.headers.get('cookie') || '').match(/(?:^|;\s*)ho_gmail_state=([0-9a-f]+)/)?.[1] || '';
+  if (!saved || saved.state !== state || cookieState !== state || Date.now() - Number(saved.createdAt || 0) > 10 * 60 * 1000) {
+    return page('Gmail connection failed', '<p>State check failed or expired. Start again from /auth/google/start.</p>');
+  }
+  await env.OAUTH_STORE.delete(GMAIL_OAUTH_STATE_KEY);
+  const form = new URLSearchParams({
+    code,
+    client_id: env.GMAIL_CLIENT_ID.trim(),
+    client_secret: env.GMAIL_CLIENT_SECRET.trim(),
+    redirect_uri: `${origin}/auth/google/callback`,
+    grant_type: 'authorization_code',
+  });
+  const res = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: form,
+  });
+  const data = await res.json().catch(() => null);
+  if (!res.ok || !data || !data.refresh_token) {
+    const detail = data && data.error ? String(data.error) : `status ${res.status}`;
+    return page('Gmail connection failed', `<p>Token exchange failed: ${escapeHtml(detail)}. No refresh token was stored.</p>`);
+  }
+  await saveStoredGmailRefreshToken(env, data.refresh_token);
+  // Self-test with the credential exactly as the mail channel resolves
+  // it, so a green page means mail genuinely works.
+  try {
+    const token = await getGmailAccessToken(env, true);
+    const profRes = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/profile', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const prof = await profRes.json().catch(() => null);
+    if (!profRes.ok || !prof || !prof.emailAddress) throw new Error(`profile status ${profRes.status}`);
+    return page('Gmail connected', `<p>Mailbox: ${escapeHtml(prof.emailAddress)}</p><p>Refresh token stored and verified with a live Gmail API call. The HandsOff mail channel is ready.</p>`);
+  } catch (e) {
+    return page('Gmail token stored, self-test failed', `<p>${escapeHtml(String(e?.message ?? e).slice(0, 300))}</p><p>The token was stored, but a live check failed. Do not treat the mail channel as working.</p>`);
+  }
+}
+
+async function handleGoogleStatus(request, env) {
+  if (!env.TICK_SECRET) return json({ ok: false, code: 'TICK_NOT_CONFIGURED' }, 503);
+  const given = request.headers.get('x-tick-secret') || '';
+  if (!timingSafeEqual(given, env.TICK_SECRET)) return json({ ok: false, code: 'BAD_TICK_SECRET' }, 401);
+  const creds = await resolveGmailCredentials(env);
+  if (!creds) return json({ ok: true, configured: false });
+  try {
+    const token = await getGmailAccessToken(env, true);
+    const profRes = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/profile', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const prof = await profRes.json().catch(() => null);
+    if (!profRes.ok || !prof || !prof.emailAddress) {
+      return json({ ok: true, configured: true, source: creds.source, exchangeOk: false, error: `profile status ${profRes.status}` });
+    }
+    return json({ ok: true, configured: true, source: creds.source, exchangeOk: true, email: prof.emailAddress });
+  } catch (e) {
+    return json({ ok: true, configured: true, source: creds.source, exchangeOk: false, error: String(e?.message ?? e).slice(0, 200) });
+  }
+}
+
 export async function handleFetch(request, env) {
   try {
     const url = new URL(request.url);
@@ -5741,6 +5907,15 @@ export async function handleFetch(request, env) {
     }
     if (method === 'GET' && pathname === '/auth/callback') {
       return handleAuthCallback(request, env);
+    }
+    if (method === 'GET' && pathname === '/auth/google/start') {
+      return handleGoogleStart(request, env, url.origin);
+    }
+    if (method === 'GET' && pathname === '/auth/google/callback') {
+      return handleGoogleCallback(request, env, url.origin);
+    }
+    if (method === 'GET' && pathname === '/auth/google/status') {
+      return handleGoogleStatus(request, env);
     }
     if (method === 'POST' && pathname === '/auth/claim') {
       return handleAuthClaim(request, env);
