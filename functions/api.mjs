@@ -5669,6 +5669,8 @@ async function handleTick(request, env) {
   return json({ ok: true, now, shops: results.length, results, inboundMail }, 200);
 }
 
+const PRIVACY_HTML = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>HandsOff \u2014 Privacy Policy</title>\n<style>\n  body { font-family: -apple-system, \"Segoe UI\", Roboto, Helvetica, Arial, sans-serif; max-width: 760px; margin: 40px auto; padding: 0 20px; color: #1a1a1a; line-height: 1.6; }\n  h1 { font-size: 26px; } h2 { font-size: 18px; margin-top: 28px; }\n  p, li { font-size: 15px; }\n</style>\n</head>\n<body>\n<h1>HandsOff \u2014 Privacy Policy</h1>\n<p>Last updated: December 24, 2026</p>\n\n<p>HandsOff is a Shopify store-automation service. This policy explains what data the HandsOff backend accesses through Google APIs, why, and how it is handled.</p>\n\n<h2>What we access</h2>\n<p>The HandsOff backend connects to a single Gmail mailbox operated by HandsOff itself (the service operator's mailbox). Using the Gmail API with the <em>gmail.modify</em> scope, the backend:</p>\n<ul>\n  <li>Sends store-automation emails from that mailbox \u2014 for example order alerts to store owners, abandoned-checkout recovery messages, review invitations, and supplier notices.</li>\n  <li>Reads incoming messages addressed to per-store addresses of that same mailbox (for example <em>mailbox+store-shopname@gmail.com</em>), so customer-service automations can process replies sent to a store's address. Messages addressed to other recipients are not processed.</li>\n  <li>Marks processed messages as read.</li>\n</ul>\n\n<h2>What we do not do</h2>\n<ul>\n  <li>We do not access any Gmail account other than the service operator's own mailbox.</li>\n  <li>We do not sell, rent, or share message content or email addresses with third parties for advertising.</li>\n  <li>We do not use Gmail data to train advertising or general-purpose AI models.</li>\n  <li>HandsOff's use of information received from Google APIs adheres to the Google API Services User Data Policy, including the Limited Use requirements.</li>\n</ul>\n\n<h2>Storage and retention</h2>\n<p>Email content is processed in memory to run the automations and is not stored permanently, except for short-lived processing records (such as message IDs used to prevent duplicate handling), which are retained only as long as needed for the automations to work. OAuth credentials for the operator mailbox are stored encrypted on our backend infrastructure.</p>\n\n<h2>Revocation and contact</h2>\n<p>Access can be revoked at any time from the Google account's third-party access page (myaccount.google.com/permissions). Questions about this policy: jesusyhy@gmail.com.</p>\n</body>\n</html>\n";
+
 export async function handleFetch(request, env) {
   try {
     const url = new URL(request.url);
@@ -5678,6 +5680,11 @@ export async function handleFetch(request, env) {
     if (method === 'GET' && pathname === '/') {
       return new Response('HandsOff Shopify OAuth backend — ok\n', {
         headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      });
+    }
+    if (method === 'GET' && pathname === '/privacy') {
+      return new Response(PRIVACY_HTML, {
+        headers: { 'Content-Type': 'text/html; charset=utf-8' },
       });
     }
     if (method === 'GET' && pathname === '/health') return json({ ok: true });
