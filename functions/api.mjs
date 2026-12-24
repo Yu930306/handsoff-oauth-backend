@@ -727,10 +727,16 @@ async function handleSessionCheck(request, env) {
   }
   console.log(`session-check shop=${verified.shop} matched=${verified.matched}`);
   if (request.headers.get('X-HandsOff-Exchange') === '1') {
-    // Best-effort token exchange at Shopify's own OAuth endpoint: runs the
-    // documented session-token authentication flow end to end. The outcome
-    // never changes the session-check result; the response body is logged
-    // (truncated) so a rejection reason is visible in the function logs.
+    // Token exchange at Shopify's own OAuth endpoint: the documented way
+    // for a managed-install (embedded) app to obtain an OFFLINE access
+    // token from a session token. This is the ONLY token provisioning
+    // path for stores installed through the current embedded flow (the
+    // classic /auth/callback code exchange never runs for them), so a
+    // successful exchange is persisted as the shop's install record —
+    // without it the cloud execution engine has no token and every
+    // automation silently no-ops (found 2026-12-24 on the fresh
+    // reviewer-path dev store: shops:index stayed empty after install).
+    // Best-effort: the outcome never changes the session-check result.
     try {
       const form = new URLSearchParams({
         client_id: requireEnv(env, 'SHOPIFY_CLIENT_ID'),
@@ -738,6 +744,7 @@ async function handleSessionCheck(request, env) {
         grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
         subject_token: m[1],
         subject_token_type: 'urn:ietf:params:oauth:token-type:id_token',
+        requested_token_type: 'urn:shopify:params:oauth:token-type:offline-access-token',
       });
       const ex = await fetch(`https://${verified.shop}/admin/oauth/access_token`, {
         method: 'POST',
@@ -745,7 +752,23 @@ async function handleSessionCheck(request, env) {
         body: form,
       });
       const exBody = await ex.text().catch(() => '');
-      console.log(`session-check exchange shop=${verified.shop} status=${ex.status} body=${exBody.slice(0, 200)}`);
+      let saved = false;
+      if (ex.ok) {
+        try {
+          const data = JSON.parse(exBody);
+          if (data && data.access_token) {
+            await saveInstallRecord(env.OAUTH_STORE, await encKeyB64(env), {
+              shop: verified.shop,
+              accessToken: data.access_token,
+              scope: typeof data.scope === 'string' ? data.scope : '',
+              refreshToken: typeof data.refresh_token === 'string' ? data.refresh_token : null,
+              expiresInSec: Number(data.expires_in) > 0 ? Number(data.expires_in) : null,
+            });
+            saved = true;
+          }
+        } catch { /* body not JSON / store failed — logged below via saved=false */ }
+      }
+      console.log(`session-check exchange shop=${verified.shop} status=${ex.status} saved=${saved} body=${exBody.slice(0, 200)}`);
     } catch (e) {
       console.log('session-check exchange error=' + (e && e.message ? e.message : 'unknown'));
     }
