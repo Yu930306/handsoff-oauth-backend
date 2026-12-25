@@ -3893,7 +3893,7 @@ async function processCheckoutJobs(env, shop, state, now) {
     }
     try {
       if (job.stage === 'email1') {
-        if (await checkOrderPlaced(env, shop, job.facts)) continue; // recovered — done
+        if (await checkOrderPlaced(env, shop, job.facts)) { console.log(`exec E shop=${shop} checkout=${job.checkoutId} outcome=recovered-skip`); continue; } // recovered — done
         const userText = `Customer first name: ${job.facts.customer_name}\nCustomer email: ${job.facts.customer_email}\nCart items: ${job.facts.items_summary}\nCart total: ${job.facts.checkout_total} ${job.facts.currency}\nCheckout URL: ${job.facts.checkout_url}`;
         const draft = await aiOrTemplate(
           env,
@@ -3912,10 +3912,12 @@ async function processCheckoutJobs(env, shop, state, now) {
           await alertOwner(env, state, 'Workflow E — Gmail Send Recovery Email failed.', `Workflow E — Gmail Send Recovery Email failed.\nThe Claude draft was ready but the send returned no message ID.\nCheckout: ${job.facts.customer_email}.\nCheck the Gmail credential and the send-to address, then re-run.`);
           continue; // Recovery Email Sent? false — no day-2 wait, as wired
         }
+        console.log(`exec E shop=${shop} checkout=${job.checkoutId} outcome=email1-sent to=${job.facts.customer_email}`);
         remaining.push({ ...job, stage: 'email2', dueAt: now + 2 * 24 * 60 * 60 * 1000, draft: { email_2_subject: draft.email_2_subject, email_2_body: draft.email_2_body } });
       } else if (job.stage === 'email2') {
-        if (await checkOrderPlaced(env, shop, job.facts)) continue; // recovered — done
+        if (await checkOrderPlaced(env, shop, job.facts)) { console.log(`exec E shop=${shop} checkout=${job.checkoutId} outcome=recovered-skip-2`); continue; } // recovered — done
         await sendMail(env, { to: job.facts.customer_email, subject: job.draft.email_2_subject, text: job.draft.email_2_body });
+        console.log(`exec E shop=${shop} checkout=${job.checkoutId} outcome=email2-sent to=${job.facts.customer_email}`);
       }
     } catch (e) {
       console.log(`exec E shop=${shop} checkout=${job.checkoutId} error=${String(e?.message ?? e).slice(0, 200)}`);
