@@ -3780,7 +3780,7 @@ function checkoutFacts(item) {
   const items_summary = line_items.map((li) => (li.title || '') + ' x' + (li.quantity || 1)).join('; ');
   const has_email = !!(item.email && String(item.email).includes('@'));
   const has_items = line_items.length > 0;
-  return { checkout_id: item.id || '', customer_email: item.email || '', customer_name: (item.customer && item.customer.first_name) || '', items_count: line_items.length, items_summary, checkout_total: item.total_price || '', currency: item.currency || 'USD', checkout_url: item.abandoned_checkout_url || '', abandoned_at: item.created_at || '', has_email, has_items };
+  return { checkout_id: item.id || '', customer_email: item.email || '', customer_name: (item.customer && item.customer.first_name) || '', items_count: line_items.length, items_summary, checkout_total: item.total_price || '', currency: item.currency || 'USD', checkout_url: item.abandoned_checkout_url || '', abandoned_at: item.updated_at || item.created_at || '', has_email, has_items };
 }
 
 function parseRecoveryEmails(item, facts) {
