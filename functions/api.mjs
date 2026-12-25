@@ -2379,19 +2379,28 @@ async function handleExecutionWebhook(request, env, topic) {
     return json(out);
   }
 
-  if (topic === 'checkouts/create') {
+  if (topic === 'checkouts/create' || topic === 'checkouts/update') {
     // Stage 2: workflow E enrols the checkout into the delayed
     // recovery queue; the sends themselves happen from /internal/tick.
+    // Both events feed the same enrolment: in the standard storefront
+    // flow the create payload carries NO email yet (the checkout exists
+    // before the customer types one), so create alone would enrol
+    // almost nothing — the update event that adds the email is the one
+    // that enrols. Dedup is shared across the two topics and the job
+    // list itself is keyed by checkout id, so a checkout enrols once.
     if (!automationEnabled(state, 'E')) {
       return json({ ok: true, executed: false, reason: 'automation-off' });
     }
-    const dedupKey = `exec:${shop}:${topic}:${entityId}:E`;
+    const dedupKey = `exec:${shop}:checkouts:${entityId}:E`;
     if (entityId && (await env.OAUTH_STORE.get(dedupKey))) {
       return json({ ok: true, executed: false, reason: 'duplicate' });
     }
     try {
       const enq = await enqueueCheckoutJob(env, shop, payload);
-      if (!enq.executed) return json({ ok: true, executed: false, reason: enq.reason });
+      if (!enq.executed) {
+        console.log(`exec webhook topic=${topic} shop=${shop} E skipped=${enq.reason}`);
+        return json({ ok: true, executed: false, reason: enq.reason });
+      }
       if (entityId) await env.OAUTH_STORE.put(dedupKey, '1', { expirationTtl: 3600 });
       return json({ ok: true, executed: true, queued: true });
     } catch (e) {
@@ -2439,7 +2448,8 @@ async function handleExecutionWebhook(request, env, topic) {
 //      trigger is a Gmail poll of the MERCHANT's mailbox, which this
 //      app has no channel to; the execution logic is fully ported and
 //      reachable through the signed endpoint)
-//   E  POST /webhooks/checkouts-create -> KV delayed job, advanced by
+//   E  POST /webhooks/checkouts-create + /webhooks/checkouts-update
+//      -> KV delayed job, advanced by
 //      the scheduler tick (30-minute wait, day-2 follow-up)
 //   I  products/create (same webhook as A; separate switch + dedup)
 //   0/F/G/H/K/L  POST /internal/tick  (secret-gated scheduler entry an
@@ -5973,6 +5983,9 @@ export async function handleFetch(request, env) {
     }
     if (method === 'POST' && pathname === '/webhooks/checkouts-create') {
       return handleExecutionWebhook(request, env, 'checkouts/create');
+    }
+    if (method === 'POST' && pathname === '/webhooks/checkouts-update') {
+      return handleExecutionWebhook(request, env, 'checkouts/update');
     }
     if (method === 'POST' && pathname === '/internal/tick') {
       return handleTick(request, env);
