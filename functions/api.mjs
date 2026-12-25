@@ -3089,6 +3089,20 @@ function buildPerformanceReportFromTemplate(input, metrics, settings) {
   const prev_aov = prev_orders > 0 ? Math.round((prev_revenue / prev_orders) * 100) / 100 : 0;
   if (prev_orders > 0 && aov < prev_aov) actions.push('Consider a bundle or free-shipping threshold');
   if (prev_orders > 0 && orders > prev_orders) actions.push('Keep the best seller in stock and featured');
+  // Defect #18: the three rules above all stay silent for a first-sales
+  // week (previous week empty -> pct is 0 and prev_orders is 0, so every
+  // gate misses) and for a zero-order week — the 2026-12-26 final-check
+  // run shipped a report whose "Do this week" section was empty. Cover
+  // both shapes with actions tied to this week's own numbers.
+  const bestSeller = top_products.length ? top_products[0].replace(/ x\d+$/, '') : '';
+  if (orders === 0) {
+    actions.push('No orders this week — check the storefront is live and products are published, then run a small promo or add a new product to restart sales');
+  } else if (!actions.length && bestSeller) {
+    actions.push('Feature ' + bestSeller + ' — this week\'s best seller (' + top_products[0] + ') — on the home page and in your next promo');
+  }
+  if (!actions.length) {
+    actions.push('Review this week\'s numbers — ' + orders + ' orders, $' + revenue + ' revenue — and feature your best-selling product');
+  }
   return { report_email: settings.report_email, store_name: settings.store_name, week_start: metrics.week_start, revenue, orders, aov, vs_last_week_pct: pct, headline, insights: insights.slice(0, 4), actions: actions.slice(0, 3), top_products, parse_error: false, parse_error_message: '', fallback_used: true, fallback_reason: fallbackReasonOf(input) };
 }
 
@@ -3110,6 +3124,13 @@ async function executeWeeklyReport(env, shop, state, now) {
     (item) => parsePerformanceReport(item, metrics, settings),
     (input) => buildPerformanceReportFromTemplate(input, metrics, settings),
   );
+  // Defect #18: an AI reply whose actions array is empty passed
+  // validation in parsePerformanceReport and shipped an empty
+  // "Do this week" section. Fill from the template rules for the same
+  // metrics so the section never goes out empty on either path.
+  if (!Array.isArray(report.actions) || report.actions.length === 0) {
+    report.actions = buildPerformanceReportFromTemplate(null, metrics, settings).actions;
+  }
   // Workflow H's "Alert AI Failed" node is dead in the source JSON
   // (no incoming connection) — not sent, as in the original.
   const text = report.headline + '\n\nRevenue: $' + report.revenue + ' (' + (report.vs_last_week_pct >= 0 ? '+' : '') + report.vs_last_week_pct + '% vs last week) · Orders: ' + report.orders + ' · Average order value: $' + report.aov + '\n\nWhat happened:\n' + report.insights.map((i) => '• ' + i).join('\n') + '\n\nDo this week:\n' + report.actions.map((a) => '• ' + a).join('\n') + '\n\nTop products:\n' + report.top_products.map((t) => '• ' + t).join('\n');
