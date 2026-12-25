@@ -4765,6 +4765,49 @@ const STAGED_UPLOADS_MUTATION = 'mutation stagedUploadsCreate($input: [StagedUpl
 const FILE_CREATE_MUTATION = 'mutation fileCreate($files: [FileCreateInput!]!) { fileCreate(files: $files) { userErrors { field message } } }';
 const PRODUCT_SET_MUTATION = 'mutation productSet($input: ProductSetInput!, $synchronous: Boolean) { productSet(input: $input, synchronous: $synchronous) { product { id title status tags variants(first: 1) { nodes { id price } } media(first: 50) { nodes { id mediaContentType status } } images(first: 50) { nodes { id } } } productSetOperation { id status userErrors { field message code } } } }';
 const PRODUCT_READBACK_QUERY = 'query product($id: ID!) { product(id: $id) { id title status tags descriptionHtml variants(first: 1) { nodes { id price } } media(first: 50) { nodes { id mediaContentType status } } images(first: 50) { nodes { id } } } }';
+const PUBLICATIONS_QUERY = 'query HandsOffPublications { publications(first: 50, catalogType: APP) { nodes { id name catalog { title } } } }';
+const PUBLISHABLE_PUBLISH_MUTATION = 'mutation HandsOffPublishProduct($id: ID!, $input: [PublicationInput!]!) { publishablePublish(id: $id, input: $input) { publishable { id } userErrors { field message } } }';
+
+// Publish a freshly created product to the Online Store channel.
+// productSet creates the product ACTIVE but on no sales channel
+// (live-run defect #15, 2026-12-25): the admin showed "no channel"
+// and the storefront 404'd until a human ticked the channel by
+// hand. Publishing goes through publishablePublish, which needs
+// the read_publications + write_publications scopes — NOT in the
+// app's current scope set — so on today's installs this step gets
+// an access error back from Shopify. It is strictly best-effort:
+// the outcome is logged and reported on the listing result as
+// `publication`, and a failure never fails the listing itself.
+// Once the publications scopes ship in a new app version, the
+// same code path starts succeeding with no further change.
+async function publishProductToOnlineStore(env, shop, productId) {
+  try {
+    const pubs = await shopifyGraphQL(env, shop, PUBLICATIONS_QUERY, {});
+    const nodes = pubs && pubs.data && pubs.data.publications && Array.isArray(pubs.data.publications.nodes) ? pubs.data.publications.nodes : null;
+    if (!nodes) {
+      const why = !pubs ? 'no response' : (pubs.error ? JSON.stringify(pubs.error) : (pubs.errors ? JSON.stringify(pubs.errors) : 'no publications payload'));
+      console.log(`listing B shop=${shop} publication lookup failed: ${String(why).slice(0, 200)}`);
+      return { publication: 'failed', publication_error: ('publications query failed: ' + why).slice(0, 300) };
+    }
+    const os = nodes.find((n) => String((n.catalog && n.catalog.title) || n.name || '').trim().toLowerCase() === 'online store');
+    if (!os) {
+      console.log(`listing B shop=${shop} publication: no Online Store publication on this shop`);
+      return { publication: 'not-found', publication_error: 'Online Store publication not found on this shop' };
+    }
+    const res = await shopifyGraphQL(env, shop, PUBLISHABLE_PUBLISH_MUTATION, { id: productId, input: [{ publicationId: os.id }] });
+    const pp = res && res.data && res.data.publishablePublish;
+    const errs = !res ? 'no response' : (res.error ? JSON.stringify(res.error) : (res.errors && res.errors.length ? JSON.stringify(res.errors) : (pp && pp.userErrors && pp.userErrors.length ? JSON.stringify(pp.userErrors) : null)));
+    if (errs || !pp) {
+      console.log(`listing B shop=${shop} publishablePublish failed: ${String(errs || 'no payload').slice(0, 200)}`);
+      return { publication: 'failed', publication_error: String(errs || 'publishablePublish returned no payload').slice(0, 300) };
+    }
+    console.log(`listing B shop=${shop} publication: published product=${productId} to Online Store`);
+    return { publication: 'published' };
+  } catch (e) {
+    console.log(`listing B shop=${shop} publish step error=${String(e?.message ?? e).slice(0, 200)}`);
+    return { publication: 'failed', publication_error: String(e?.message ?? e).slice(0, 300) };
+  }
+}
 
 function b64ToBytes(b64) {
   const bin = atob(String(b64).replace(/\s/g, ''));
@@ -4912,10 +4955,14 @@ async function executeListingB(env, shop, state, body) {
   if (failed.length) {
     return fail('verify', failed.join('；'), { batch_id: buildBase.batch_id, title: buildBase.title, price: buildBase.price, image_count: buildBase.image_count });
   }
+  // Publish to the Online Store channel (defect #15 fix). Strictly
+  // best-effort — see publishProductToOnlineStore: the result rides
+  // on the success body as `publication` and never fails the listing.
+  const pub = await publishProductToOnlineStore(env, shop, product.id);
   // Respond - Success, verbatim body (log_ok/log_error describe the
   // Sheets log in the original; Sheets logging is omitted in the
   // cloud, so they report "no log error").
-  return { status: 'success', batch_id: buildBase.batch_id, product_id: product.id, title: buildBase.title, price: buildBase.price, tags: finalTags, image_count: buildBase.image_count, log_ok: true, log_error: null };
+  return { status: 'success', batch_id: buildBase.batch_id, product_id: product.id, title: buildBase.title, price: buildBase.price, tags: finalTags, image_count: buildBase.image_count, log_ok: true, log_error: null, ...pub };
 }
 
 async function handleListingIngest(request, env) {
@@ -5135,6 +5182,14 @@ async function deliverDraftToOwner(env, state, workflowLabel, draft) {
 
 async function executeOrderStatusLookup(env, shop, state, message) {
   const extract = extractOrderNumberD(message);
+  if (!extract.order_number) {
+    // No order reference anywhere in the message: D has nothing to
+    // look up, so skip quietly. Drafting a "couldn't find order ___"
+    // reply (blank order number) for every non-order support email
+    // was live-run defect #13 (2026-12-25).
+    console.log(`exec D shop=${shop} skipped=no-order-ref`);
+    return { executed: false, action: 'skipped', skipped: 'no-order-ref', reason: 'no-order-ref' };
+  }
   let lookupResp = null;
   let lookupRan = false;
   if (extract.order_number) {
