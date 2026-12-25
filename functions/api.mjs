@@ -4783,7 +4783,7 @@ const STAGED_UPLOADS_MUTATION = 'mutation stagedUploadsCreate($input: [StagedUpl
 const FILE_CREATE_MUTATION = 'mutation fileCreate($files: [FileCreateInput!]!) { fileCreate(files: $files) { userErrors { field message } } }';
 const PRODUCT_SET_MUTATION = 'mutation productSet($input: ProductSetInput!, $synchronous: Boolean) { productSet(input: $input, synchronous: $synchronous) { product { id title status tags variants(first: 1) { nodes { id price } } media(first: 50) { nodes { id mediaContentType status } } images(first: 50) { nodes { id } } } productSetOperation { id status userErrors { field message code } } } }';
 const PRODUCT_READBACK_QUERY = 'query product($id: ID!) { product(id: $id) { id title status tags descriptionHtml variants(first: 1) { nodes { id price } } media(first: 50) { nodes { id mediaContentType status } } images(first: 50) { nodes { id } } } }';
-const PUBLICATIONS_QUERY = 'query HandsOffPublications { publications(first: 50, catalogType: APP) { nodes { id name catalog { title } } } }';
+const PUBLICATIONS_QUERY = 'query HandsOffPublications { publications(first: 50, catalogType: APP) { nodes { id name catalog { title ... on AppCatalog { apps(first: 5) { nodes { handle title } } } } } } }';
 const PUBLISHABLE_PUBLISH_MUTATION = 'mutation HandsOffPublishProduct($id: ID!, $input: [PublicationInput!]!) { publishablePublish(id: $id, input: $input) { publishable { id } userErrors { field message } } }';
 
 // Publish a freshly created product to the Online Store channel.
@@ -4791,13 +4791,17 @@ const PUBLISHABLE_PUBLISH_MUTATION = 'mutation HandsOffPublishProduct($id: ID!, 
 // (live-run defect #15, 2026-12-25): the admin showed "no channel"
 // and the storefront 404'd until a human ticked the channel by
 // hand. Publishing goes through publishablePublish, which needs
-// the read_publications + write_publications scopes — NOT in the
-// app's current scope set — so on today's installs this step gets
-// an access error back from Shopify. It is strictly best-effort:
-// the outcome is logged and reported on the listing result as
-// `publication`, and a failure never fails the listing itself.
-// Once the publications scopes ship in a new app version, the
-// same code path starts succeeding with no further change.
+// the read_publications + write_publications scopes (shipped in
+// handsoff-installer-10). It is strictly best-effort: the outcome
+// is logged and reported on the listing result as `publication`,
+// and a failure never fails the listing itself.
+// Identifying the Online Store publication: per Shopify's own
+// docs the catalog title is NOT exactly "Online Store" (it only
+// includes it) and the publication name is deprecated/localized,
+// so match on the AppCatalog app handle `online_store` first,
+// then fall back to a title/name substring match (incl. the zh
+// rendering 在线商店). The original exact-equality match missed
+// on a real shop (final-check run, 2026-12-26) — defect #16.
 async function publishProductToOnlineStore(env, shop, productId) {
   try {
     const pubs = await shopifyGraphQL(env, shop, PUBLICATIONS_QUERY, {});
@@ -4807,9 +4811,16 @@ async function publishProductToOnlineStore(env, shop, productId) {
       console.log(`listing B shop=${shop} publication lookup failed: ${String(why).slice(0, 200)}`);
       return { publication: 'failed', publication_error: ('publications query failed: ' + why).slice(0, 300) };
     }
-    const os = nodes.find((n) => String((n.catalog && n.catalog.title) || n.name || '').trim().toLowerCase() === 'online store');
+    const labelOf = (n) => String((n.catalog && n.catalog.title) || n.name || '').trim().toLowerCase();
+    const handlesOf = (n) => {
+      const appNodes = n && n.catalog && n.catalog.apps && Array.isArray(n.catalog.apps.nodes) ? n.catalog.apps.nodes : [];
+      return appNodes.map((a) => String((a && a.handle) || '').trim().toLowerCase());
+    };
+    const os = nodes.find((n) => handlesOf(n).includes('online_store'))
+      || nodes.find((n) => labelOf(n).includes('online store') || labelOf(n).includes('在线商店'));
     if (!os) {
-      console.log(`listing B shop=${shop} publication: no Online Store publication on this shop`);
+      const seen = nodes.map((n) => `${n.id}|${labelOf(n) || '(no title)'}|${handlesOf(n).join(',') || '(no app)'}`).join('; ');
+      console.log(`listing B shop=${shop} publication: no Online Store publication on this shop; candidates: ${seen.slice(0, 300)}`);
       return { publication: 'not-found', publication_error: 'Online Store publication not found on this shop' };
     }
     const res = await shopifyGraphQL(env, shop, PUBLISHABLE_PUBLISH_MUTATION, { id: productId, input: [{ publicationId: os.id }] });
