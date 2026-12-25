@@ -2149,7 +2149,17 @@ async function executeAutoProductDescription(env, shop, product) {
   const notifyEmail = setup.notifyEmail || '';
   const productId = String(product.id ?? '').split('/').pop();
   if (!productId) return { executed: false, reason: 'no-product-id' };
-  if (String(product.body_html ?? '').trim() !== '') {
+  // Emptiness is judged on visible text, not raw HTML: Shopify's rich
+  // text editor saves an empty paragraph ("<p></p>") when a merchant
+  // merely clicks into the description box, and that must still count
+  // as "no description" (found live 2026-12-25 on a fresh-store walk:
+  // A skipped a visually blank product with description-not-empty).
+  const descText = String(product.body_html ?? '')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .trim();
+  if (descText !== '') {
     return { executed: false, reason: 'description-not-empty' };
   }
   const provider = setup.aiProvider;
