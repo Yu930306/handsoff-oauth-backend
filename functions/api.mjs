@@ -4784,7 +4784,7 @@ const FILE_CREATE_MUTATION = 'mutation fileCreate($files: [FileCreateInput!]!) {
 const PRODUCT_SET_MUTATION = 'mutation productSet($input: ProductSetInput!, $synchronous: Boolean) { productSet(input: $input, synchronous: $synchronous) { product { id title status tags variants(first: 1) { nodes { id price } } media(first: 50) { nodes { id mediaContentType status } } images(first: 50) { nodes { id } } } productSetOperation { id status userErrors { field message code } } } }';
 const PRODUCT_READBACK_QUERY = 'query product($id: ID!) { product(id: $id) { id title status tags descriptionHtml variants(first: 1) { nodes { id price } } media(first: 50) { nodes { id mediaContentType status } } images(first: 50) { nodes { id } } } }';
 const PUBLICATIONS_QUERY = 'query HandsOffPublications { publications(first: 50, catalogType: APP) { nodes { id name catalog { title ... on AppCatalog { apps(first: 5) { nodes { handle title } } } } } } }';
-const PUBLISHABLE_PUBLISH_MUTATION = 'mutation HandsOffPublishProduct($id: ID!, $input: [PublicationInput!]!) { publishablePublish(id: $id, input: $input) { publishable { id } userErrors { field message } } }';
+const PUBLISHABLE_PUBLISH_MUTATION = 'mutation HandsOffPublishProduct($id: ID!, $input: [PublicationInput!]!) { publishablePublish(id: $id, input: $input) { publishable { ... on Product { id } } userErrors { field message } } }';
 
 // Publish a freshly created product to the Online Store channel.
 // productSet creates the product ACTIVE but on no sales channel
@@ -4802,6 +4802,10 @@ const PUBLISHABLE_PUBLISH_MUTATION = 'mutation HandsOffPublishProduct($id: ID!, 
 // then fall back to a title/name substring match (incl. the zh
 // rendering 在线商店). The original exact-equality match missed
 // on a real shop (final-check run, 2026-12-26) — defect #16.
+// The publish mutation must not select `id` directly on the
+// Publishable interface (no such field — inline fragment on
+// Product required); the bare selection was schema-invalid and
+// Shopify rejected every call (same run) — defect #17.
 async function publishProductToOnlineStore(env, shop, productId) {
   try {
     const pubs = await shopifyGraphQL(env, shop, PUBLICATIONS_QUERY, {});
