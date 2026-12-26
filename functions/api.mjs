@@ -2172,12 +2172,19 @@ async function executeAutoProductDescription(env, shop, product) {
   // merely clicks into the description box, and that must still count
   // as "no description" (found live 2026-12-25 on a fresh-store walk:
   // A skipped a visually blank product with description-not-empty).
-  const descText = String(product.body_html ?? '')
+  // Two adversarial-sweep refinements (2026-12-26): numeric whitespace
+  // entities (&#160;) count as whitespace too, and embedded media
+  // counts as CONTENT — a description that is only a size-chart
+  // image or a video is something the merchant put there on purpose,
+  // and overwriting it would destroy it.
+  const rawHtml = String(product.body_html ?? '');
+  const descText = rawHtml
     .replace(/<[^>]*>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
+    .replace(/&(nbsp|#0*160|#x0*a0);?/gi, ' ')
     .replace(/&amp;/gi, '&')
     .trim();
-  if (descText !== '') {
+  const hasMedia = /<(img|iframe|video|embed|object|audio|source)\b/i.test(rawHtml);
+  if (descText !== '' || hasMedia) {
     return { executed: false, reason: 'description-not-empty' };
   }
   const provider = setup.aiProvider;
@@ -2860,7 +2867,7 @@ async function executeTokenRefresher(env, shop, state) {
 // Workflow G — Inventory Alert + Supplier Email
 // ---------------------------------------------------------------------
 
-const INVENTORY_LEVELS_QUERY = 'query InventoryLevels { products(first: 50) { edges { node { id title vendor variants(first: 20) { edges { node { id sku title inventoryQuantity } } } } } } }';
+const INVENTORY_LEVELS_QUERY = 'query InventoryLevels { products(first: 50) { edges { node { id title vendor variants(first: 20) { edges { node { id sku title inventoryQuantity inventoryItem { tracked } } } } } } }';
 
 const SUPPLIER_SYSTEM_PROMPT = `PROMPT v1.0 — Supplier Restock Email
 
@@ -2890,6 +2897,14 @@ function computeLowStock(inv, threshold) {
     const product = e.node || {};
     for (const v of (product.variants?.edges || [])) {
       const variant = v.node || {};
+      // Adversarial sweep (2026-12-26): a variant whose inventory
+      // is NOT tracked reports inventoryQuantity null, which the
+      // ?? 0 below turned into a permanent false low-stock alert
+      // (the merchant chose not to track it — there is no stock
+      // level to alert on). Skip explicitly untracked variants;
+      // a variant with no inventoryItem data at all keeps the
+      // legacy behaviour.
+      if (variant.inventoryItem && variant.inventoryItem.tracked === false) continue;
       // Cloud fix (2026-12-25): the source workflow skipped SKU-less
       // variants entirely, so a shop whose products carry no SKU (the
       // common case for hand-created products) could never trigger a
@@ -2999,8 +3014,8 @@ async function executeInventoryAlert(env, shop, state) {
 // Workflow H — Weekly Performance Report
 // ---------------------------------------------------------------------
 
-const ORDERS_LAST_WEEK_QUERY = 'query OrdersLastWeek($q: String!) { orders(first: 100, query: $q) { edges { node { id totalPriceSet { shopMoney { amount } } lineItems(first: 50) { edges { node { title quantity } } } } } } }';
-const ORDERS_PREV_WEEK_QUERY = 'query OrdersPrevWeek($q: String!) { orders(first: 100, query: $q) { edges { node { id totalPriceSet { shopMoney { amount } } } } } }';
+const ORDERS_LAST_WEEK_QUERY = 'query OrdersLastWeek($q: String!) { orders(first: 100, query: $q) { edges { node { id totalPriceSet { shopMoney { amount } } totalRefundedSet { shopMoney { amount } } displayFinancialStatus cancelledAt lineItems(first: 50) { edges { node { title quantity } } } } } } }';
+const ORDERS_PREV_WEEK_QUERY = 'query OrdersPrevWeek($q: String!) { orders(first: 100, query: $q) { edges { node { id totalPriceSet { shopMoney { amount } } totalRefundedSet { shopMoney { amount } } displayFinancialStatus cancelledAt } } } }';
 
 const PERFORMANCE_SYSTEM_PROMPT = `PROMPT v1.0 — Weekly Performance Analysis
 
@@ -3020,25 +3035,39 @@ const PERFORMANCE_SCHEMA_GEMINI = {
   required: ['headline', 'insights', 'actions', 'top_products'],
 };
 
-// Compute Weekly Metrics, verbatim logic.
+// Compute Weekly Metrics, verbatim logic. One cloud correction
+// (adversarial sweep, 2026-12-26): refunded money is not revenue.
+// Cancelled, voided and fully refunded orders are excluded from
+// both the revenue and the order count, and a partial refund is
+// netted out of its order's total — before this, a week whose
+// only order was fully refunded reported that money as revenue.
+// Orders carrying none of the new fields (older fixtures) behave
+// exactly as before.
 function computeWeeklyMetrics(lastResp, prevResp, now) {
   function totals(edges) {
     let revenue = 0;
+    let count = 0;
     const products = {};
     for (const e of (edges || [])) {
-      revenue += parseFloat(e.node?.totalPriceSet?.shopMoney?.amount || 0);
-      for (const li of (e.node?.lineItems?.edges || [])) {
+      const node = e.node || {};
+      if (node.cancelledAt || node.displayFinancialStatus === 'VOIDED' || node.displayFinancialStatus === 'REFUNDED') continue;
+      const total = parseFloat(node.totalPriceSet?.shopMoney?.amount || 0);
+      const refundedRaw = parseFloat(node.totalRefundedSet?.shopMoney?.amount || 0);
+      const refunded = Number.isFinite(refundedRaw) ? refundedRaw : 0;
+      revenue += Math.max(0, total - refunded);
+      count++;
+      for (const li of (node.lineItems?.edges || [])) {
         const t = li.node?.title || '';
         if (!t) continue;
         products[t] = (products[t] || 0) + (li.node?.quantity || 0);
       }
     }
-    return { revenue, products };
+    return { revenue, products, count };
   }
   const last = totals(lastResp.data?.orders?.edges);
   const prev = totals(prevResp.data?.orders?.edges);
-  const orders = (lastResp.data?.orders?.edges || []).length;
-  const prev_orders = (prevResp.data?.orders?.edges || []).length;
+  const orders = last.count;
+  const prev_orders = prev.count;
   const revenue = Math.round(last.revenue * 100) / 100;
   const prev_revenue = Math.round(prev.revenue * 100) / 100;
   const aov = orders > 0 ? Math.round((revenue / orders) * 100) / 100 : 0;
@@ -3158,7 +3187,7 @@ async function executeWeeklyReport(env, shop, state, now) {
 // independent crons (10:00 / 10:30 / Mon 09:00).
 // ---------------------------------------------------------------------
 
-const FULFILLED_ORDERS_QUERY = 'query DeliveredOrders30Days($q: String!) { orders(first: 50, query: $q) { edges { node { id name email updatedAt customer { firstName } lineItems(first: 5) { edges { node { title } } } fulfillments { deliveredAt displayStatus updatedAt } } } } }';
+const FULFILLED_ORDERS_QUERY = 'query DeliveredOrders30Days($q: String!) { orders(first: 50, query: $q) { edges { node { id name email updatedAt cancelledAt displayFinancialStatus customer { firstName } lineItems(first: 5) { edges { node { title } } } fulfillments { deliveredAt displayStatus updatedAt } } } } }';
 
 // Build Review List, verbatim logic. One adaptation at the boundary:
 // the workflow's GraphQL returns `fulfillments` as a plain array while
@@ -3257,12 +3286,27 @@ async function executeReviewInvites(env, shop, state, now) {
     const f = e.node && e.node.fulfillments;
     if (Array.isArray(f)) e.node.fulfillments = { edges: f.map((x) => ({ node: x })) };
   }
+  // Adversarial sweep (2026-12-26): a cancelled or fully refunded
+  // order can still carry a fulfillment — asking that customer for
+  // a review is wrong. Drop those orders at the same boundary.
+  if (adapted.data?.orders?.edges) {
+    adapted.data.orders.edges = adapted.data.orders.edges.filter((e) => {
+      const n = (e && e.node) || {};
+      return !n.cancelledAt && n.displayFinancialStatus !== 'REFUNDED' && n.displayFinancialStatus !== 'VOIDED';
+    });
+  }
   const list = buildReviewList(adapted, now, seamStr(state, 'reviewAfterDeliveryDays', '__REVIEW_AFTER_DELIVERY_DAYS__'), seamStr(state, 'reviewDays', '__REVIEW_DAYS__'));
   const storeName = await resolveStoreName(env, shop, state);
   let sent = 0;
   let failed = 0;
+  let skipped = 0;
   for (const item of list) {
     if (item.no_orders) continue;
+    // No customer email (order placed without one): there is
+    // nobody to invite. Skipping quietly beats a doomed send to
+    // an empty address plus a misleading "send failed" alert
+    // (adversarial sweep, 2026-12-26).
+    if (!item.customer_email) { skipped++; continue; }
     const res = await sendMail(env, { to: item.customer_email, subject: reviewEmailSubject(item), text: reviewEmailText(item, state, storeName) });
     if (res.ok) {
       sent++;
@@ -3282,7 +3326,7 @@ async function executeReviewInvites(env, shop, state, now) {
       delivered_at: item.delivered_at,
     });
   }
-  return { executed: true, invites: sent, failed };
+  return { executed: true, invites: sent, failed, skipped };
 }
 
 // Build Reminder List, verbatim logic (rows = the KV sent log, the
@@ -3522,7 +3566,7 @@ async function executeReviewWeeklySummary(env, shop, state, now) {
 // Workflow L — Customer Retention
 // ---------------------------------------------------------------------
 
-const RETENTION_ORDERS_QUERY = 'query Retention21DaysAgo($q: String!) { orders(first: 50, query: $q) { edges { node { id name createdAt email customer { id firstName tags amountSpent { amount } orders(first: 3, sortKey: CREATED_AT, reverse: true) { edges { node { createdAt } } } } lineItems(first: 5) { edges { node { title } } } } } } }';
+const RETENTION_ORDERS_QUERY = 'query Retention21DaysAgo($q: String!) { orders(first: 50, query: $q) { edges { node { id name createdAt email cancelledAt displayFinancialStatus customer { id firstName tags amountSpent { amount } orders(first: 3, sortKey: CREATED_AT, reverse: true) { edges { node { createdAt } } } } lineItems(first: 5) { edges { node { title } } } } } } }';
 
 const REPURCHASE_SYSTEM_PROMPT = `PROMPT v1.0 — Repurchase Email
 
@@ -3645,7 +3689,14 @@ async function executeCustomerRetention(env, shop, state, now) {
   const q = 'fulfillment_status:fulfilled AND updated_at:>' + iso(now - 21 * 24 * 60 * 60 * 1000) + ' AND updated_at:<' + iso(now - 20 * 24 * 60 * 60 * 1000);
   const resp = await shopifyGraphQL(env, shop, RETENTION_ORDERS_QUERY, { q });
   if (!resp) return { executed: false, reason: 'orders-lookup-failed' };
-  const rows = buildRetentionList(resp);
+  // Adversarial sweep (2026-12-26): cancelled / fully refunded
+  // orders are not win-back targets — drop them before the list
+  // is built, same rule as the review-invite leg.
+  const keptEdges = (resp.data?.orders?.edges || []).filter((e) => {
+    const n = (e && e.node) || {};
+    return !n.cancelledAt && n.displayFinancialStatus !== 'REFUNDED' && n.displayFinancialStatus !== 'VOIDED';
+  });
+  const rows = buildRetentionList({ data: { orders: { edges: keptEdges } } });
   const storeName = await resolveStoreName(env, shop, state);
   let emailed = 0;
   let vipTagged = 0;
@@ -3653,6 +3704,10 @@ async function executeCustomerRetention(env, shop, state, now) {
   for (const row of rows) {
     const facts = retentionFacts(row, state, storeName);
     if (facts.repurchased || facts.no_orders) { skipped++; continue; }
+    // No customer email: nobody to write to. Skip before drafting
+    // instead of generating a draft and then mailing the owner a
+    // misleading "send failed" alert (adversarial sweep, 2026-12-26).
+    if (!facts.customer_email) { skipped++; continue; }
     const draft = await aiOrTemplate(
       env,
       state,
@@ -4030,7 +4085,16 @@ async function processCheckoutJobs(env, shop, state, now) {
       } else if (job.stage === 'email2') {
         const placed2 = await checkOrderPlaced(env, shop, job.facts);
         if (placed2) { console.log(`exec E shop=${shop} checkout=${job.checkoutId} outcome=recovered-skip-2 order=${placed2}`); continue; } // recovered — done
-        await sendMail(env, { to: job.facts.customer_email, subject: job.draft.email_2_subject, text: job.draft.email_2_body });
+        const sent2 = await sendMail(env, { to: job.facts.customer_email, subject: job.draft.email_2_subject, text: job.draft.email_2_body });
+        if (!sent2.ok) {
+          // Adversarial sweep (2026-12-26): this send's result used
+          // to be ignored — a failed day-2 email dropped the job
+          // silently and the log even claimed email2-sent. Mirror
+          // the email-1 failure path: alert the owner, drop the job.
+          await alertOwner(env, state, 'Workflow E — Gmail Send Recovery Email failed.', `Workflow E — Gmail Send Recovery Email failed.\nThe day-2 recovery email was ready but the send returned no message ID.\nCheckout: ${job.facts.customer_email}.\nCheck the Gmail credential and the send-to address, then re-run.`);
+          console.log(`exec E shop=${shop} checkout=${job.checkoutId} outcome=email2-failed to=${job.facts.customer_email}`);
+          continue;
+        }
         console.log(`exec E shop=${shop} checkout=${job.checkoutId} outcome=email2-sent to=${job.facts.customer_email}`);
       }
     } catch (e) {
@@ -4603,9 +4667,12 @@ async function executeWeeklyAcquisition(env, shop, state, now) {
   // pack in K. When the buyer discount settings are incomplete (the
   // wizard refuses to install K without a percent), the gate fails
   // closed with the workflow's own alert instead of creating a code
-  // from placeholder values.
+  // from placeholder values. The percent must also be a sane
+  // 1–100: the setup screen enforces that range, but a hand-edited
+  // or legacy state carrying 0 (or 150) must fail closed here too
+  // rather than mint a nonsense code (adversarial sweep, 2026-12-26).
   let disc = null;
-  if (Number.isFinite(acq.discount_percent) && acq.discount_code && !acq.discount_code.startsWith('__')) {
+  if (Number.isFinite(acq.discount_percent) && acq.discount_percent >= 1 && acq.discount_percent <= 100 && acq.discount_code && !acq.discount_code.startsWith('__')) {
     disc = await ensureDiscountCode(env, shop, { code: acq.discount_code, percent: acq.discount_percent, days: acq.discount_days, title: 'Weekly feature — ' + product.title });
   }
   if (!disc || !disc.ready) {
@@ -4671,6 +4738,11 @@ function validateListingPayload(body) {
   const fail = (msg) => { ok = false; failure_reason = msg; };
   const title = typeof body.title === 'string' ? body.title.trim() : '';
   if (!title) fail('title 缺失或为空');
+  // Shopify caps product titles at 255 characters; without this
+  // check an over-long title passed validation, burned the staged
+  // uploads and only failed at productSet (adversarial sweep,
+  // 2026-12-26).
+  if (ok && title.length > 255) fail('title 最多 255 字，本次 ' + title.length + ' 字');
   const scenario = typeof body.scenario === 'string' ? body.scenario.trim() : '';
   if (ok && !scenario) fail('scenario 缺失或为空');
   if (ok && scenario.length > 200) fail('scenario 最多 200 字，本次 ' + scenario.length + ' 字');
@@ -5163,6 +5235,48 @@ function orderFactsFromLookup(extract, lookupResp, lookupRan) {
   };
 }
 
+// Order-number candidate guards (adversarial sweep, 2026-12-26).
+// A digit run counts as an order-number candidate only when it is
+// not visibly a fragment of a larger non-order token: a date
+// (2026-12-20, 12/20/2026, 2026年12月), a phone number
+// (555-123-4567), or a decimal amount (1299.00). The guards look
+// at the characters hugging the match — a digit+dash/slash pair
+// on either side means the run belongs to a longer hyphenated or
+// slashed token, and a trailing 年 marks a year. Both extractors
+// (C and D) share these guards; before them, a bare date's year
+// ("ordered on 2026-12-20") was extracted as an order number and
+// produced a doomed lookup, an owner alert and a junk draft.
+function orderCandidateAt(hay, start, len) {
+  const before = hay.slice(Math.max(0, start - 2), start);
+  const after = hay.slice(start + len, start + len + 2);
+  if (/\d[-/]$/.test(before)) return false;
+  if (/^[-/]\d/.test(after)) return false;
+  if (after.startsWith('年')) return false;
+  return true;
+}
+function firstAnchoredOrderNumber(hay, re) {
+  re.lastIndex = 0;
+  let m;
+  while ((m = re.exec(hay)) !== null) {
+    const digits = m[1];
+    const start = m.index + m[0].length - digits.length;
+    if (orderCandidateAt(hay, start, digits.length)) return digits;
+    if (m[0].length === 0) re.lastIndex++;
+  }
+  return '';
+}
+function bareOrderNumber(hay) {
+  // The trailing guard rejects a decimal point only when a digit
+  // follows it ("1299.00" is an amount), so a sentence-final
+  // period still counts ("My order is 1001.").
+  const re = /(?<![\d.])(\d{4,8})(?!\d)(?!\.\d)/g;
+  let m;
+  while ((m = re.exec(hay)) !== null) {
+    if (orderCandidateAt(hay, m.index, m[0].length)) return m[1];
+  }
+  return '';
+}
+
 // Extract Order Number (workflow D version), verbatim logic.
 function extractOrderNumberD(item) {
   const subject = item.subject || '';
@@ -5174,21 +5288,20 @@ function extractOrderNumberD(item) {
   const normalized = body.replace(/^>.*$/gm, '').replace(/^On .* wrote:$/gm, '')
     .replace(/^--\s*$/gm, '').replace(/^Sent from my iPhone.*$/gm, '').trim();
   const hay = subject + '\n' + normalized;
-  let order_number = '';
   // Numeric candidates only (RUN5 defect, 2026-12-26): the old
   // alphanumeric fallback treated the word after "order" as a
   // candidate, so "I placed an order recently..." extracted
   // "recently", ran a doomed lookup, and produced an owner
   // "order not found" alert plus a junk draft. A candidate must
   // be digits — "#1001", "order 1001", "order number 1001",
-  // "order #1001", or a bare digit string. Pure-letter words are
-  // never candidates; with no candidate the caller takes the
-  // no-order-ref skip (no lookup, no draft, no alert).
-  const anchored = hay.match(/(?:order\s*(?:number|no\.?)?\s*:?\s*#?|#\s*)(\d{4,8})\b/i);
-  if (anchored) { order_number = anchored[1]; } else {
-    const bare = hay.match(/(?<![\d.])(\d{4,8})(?![\d.])/);
-    if (bare) { order_number = bare[1]; }
-  }
+  // "order #1001", or a bare digit string — and must pass the
+  // shared context guards above (adversarial sweep, 2026-12-26):
+  // a date's year or a phone fragment is not an order number.
+  // Pure-letter words are never candidates; with no candidate
+  // the caller takes the no-order-ref skip (no lookup, no draft,
+  // no alert).
+  let order_number = firstAnchoredOrderNumber(hay, /(?:order\s*(?:number|no\.?)?\s*:?\s*#?|#\s*)(\d{4,8})\b/gi);
+  if (!order_number) order_number = bareOrderNumber(hay);
   return { subject, from: item.from || '', normalized_body: normalized, order_number };
 }
 
@@ -5209,18 +5322,21 @@ function extractOrderNumberC(j) {
   }
   const normalized_body = kept.join('\n').replace(/\n{3,}/g, '\n\n').trim();
   const text = subject + '\n' + normalized_body;
-  let order_number = null;
-  const anchored = text.match(/(?:order\s*(?:number|no\.?|#)?\s*#?)\s*(\d{4,8})\b/i);
-  if (anchored) order_number = anchored[1];
-  else {
-    const numeric = text.match(/#?\b(\d{4,8})\b/);
-    if (numeric) order_number = numeric[1];
-    else {
-      const alpha = text.match(/(?:order\s*#?\s*|#)\s*([A-Za-z0-9][A-Za-z0-9-]{4,})/i);
-      if (alpha) order_number = alpha[1];
-    }
-  }
-  return { order_number, has_order_number: !!order_number, normalized_body, subject, from, received_at: j.internalDate || j.date || '' };
+  // Numeric candidates only, same rule as D (adversarial sweep,
+  // 2026-12-26): this extractor used to carry an alphanumeric
+  // fallback identical in shape to D's old one, so "I placed an
+  // order recently..." extracted "recently" here too — a doomed
+  // lookup, a "Shopify order lookup failed" owner alert and a
+  // draft built on a bogus number (observed live during the
+  // FIX-D verification). The fallback is gone; candidates are
+  // digits only and must pass the shared context guards, so a
+  // date's year, a phone fragment or a decimal amount is never
+  // taken for an order number. With no candidate, C runs no
+  // lookup and no lookup-failed alert; it still triages and
+  // drafts its normal reply.
+  let order_number = firstAnchoredOrderNumber(text, /(?:order\s*(?:number|no\.?|#)?\s*#?)\s*(\d{4,8})\b/gi);
+  if (!order_number) order_number = bareOrderNumber(text);
+  return { order_number: order_number || null, has_order_number: !!order_number, normalized_body, subject, from, received_at: j.internalDate || j.date || '' };
 }
 
 // ---------------------------------------------------------------------
@@ -5696,7 +5812,13 @@ export function shopForInboxAddress(mailUser, address) {
   if (plus === -1) return null;
   if (local.slice(0, plus).replace(/\./g, '').toLowerCase() !== myBase) return null;
   const tagPart = local.slice(plus + 1);
-  if (!tagPart.startsWith('store-')) return null;
+  // The "store-" prefix is matched case-insensitively (adversarial
+  // sweep, 2026-12-26): mail addresses are case-insensitive in
+  // practice and our own derivation lowercases the tag, so a
+  // customer (or their mail client) writing "Store-…" or
+  // "STORE-…" must still route instead of being dropped as a
+  // recipient mismatch and re-listed forever.
+  if (!tagPart.toLowerCase().startsWith('store-')) return null;
   const tag = tagPart.slice('store-'.length).toLowerCase();
   if (!/^[a-z0-9][a-z0-9-]*$/.test(tag)) return null;
   return `${tag}.myshopify.com`;
@@ -5767,6 +5889,20 @@ function messageFromGmailPayload(full) {
 async function runInboundEmailWorkflow(env, shop, workflow, message, knownState) {
   const installed = await hasInstallRecord(env.OAUTH_STORE, shop);
   if (!installed) return { ok: false, code: 'SHOP_NOT_INSTALLED' };
+  // Machine mail is not customer mail (adversarial sweep,
+  // 2026-12-26): an out-of-office auto-reply or a delivery-failure
+  // notice addressed to a shop's plus address would otherwise be
+  // triaged and drafted like a customer question — junk drafts for
+  // the owner, and lookups mined out of a bounce's quoted text.
+  // Skip both workflows on the subject line's machine markers;
+  // the poller treats the skip as done and marks the message read.
+  const subjectLc = String((message && message.subject) || '');
+  if (/^\s*(automatic reply|auto[- ]?reply|out of office|自动回复)/i.test(subjectLc)) {
+    return { ok: true, executed: false, reason: 'auto-reply' };
+  }
+  if (/^\s*(delivery status notification|undeliverable|mail delivery (failed|failure)|delivery (has )?failed|退信|投递失败)/i.test(subjectLc)) {
+    return { ok: true, executed: false, reason: 'bounce' };
+  }
   const state = knownState || (await loadAppState(env.OAUTH_STORE, shop));
   if (!automationEnabled(state, workflow)) {
     return { ok: true, executed: false, reason: 'automation_off' };
@@ -5817,10 +5953,39 @@ export async function pollStoreInbox(env) {
               continue;
             }
             let allDone = true;
+            // Per-workflow completion marks (adversarial sweep,
+            // 2026-12-26): when one workflow succeeds and the other
+            // throws, the message stays unread and used to be
+            // re-dispatched to BOTH on the next poll — the already
+            // finished workflow ran again and produced a duplicate
+            // draft (seen live in RUN2). Each workflow is now
+            // dispatched under its own try/catch, and the moment
+            // one completes it is marked under
+            // mailproc:{shop}:{id} (7-day TTL) and skipped on
+            // later polls; only the unfinished workflow retries.
+            const procKey = `mailproc:${shop}:${ref.id}`;
+            let proc = {};
+            try { proc = JSON.parse((await env.OAUTH_STORE.get(procKey)) || '{}') || {}; } catch { proc = {}; }
             for (const wf of targets) {
-              const r = await runInboundEmailWorkflow(env, shop, wf, shaped.message, state);
-              details.push({ shop, id: ref.id, workflow: wf, executed: r.executed === true, ...(r.reason ? { reason: r.reason } : {}) });
+              if (proc[wf]) {
+                details.push({ shop, id: ref.id, workflow: wf, executed: false, reason: 'already-processed' });
+                continue;
+              }
+              let r = null;
+              try {
+                r = await runInboundEmailWorkflow(env, shop, wf, shaped.message, state);
+              } catch (e) {
+                console.log(`inbound gmail poll shop=${shop} id=${ref.id} wf=${wf} error=${String(e?.message ?? e).slice(0, 160)}`);
+                details.push({ shop, id: ref.id, workflow: wf, error: String(e?.message ?? e).slice(0, 160) });
+              }
+              if (r) {
+                details.push({ shop, id: ref.id, workflow: wf, executed: r.executed === true, ...(r.reason ? { reason: r.reason } : {}) });
+              }
               if (!r || r.ok === false) allDone = false;
+              else {
+                proc[wf] = Date.now();
+                await env.OAUTH_STORE.put(procKey, JSON.stringify(proc), { expirationTtl: 7 * 24 * 3600 });
+              }
             }
             if (allDone) {
               await gmailApi(env, `/users/me/messages/${encodeURIComponent(ref.id)}/modify`, {
