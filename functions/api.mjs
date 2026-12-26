@@ -5175,10 +5175,19 @@ function extractOrderNumberD(item) {
     .replace(/^--\s*$/gm, '').replace(/^Sent from my iPhone.*$/gm, '').trim();
   const hay = subject + '\n' + normalized;
   let order_number = '';
-  const numeric = hay.match(/(?:order|#)\s*#?(\d{4,8})\b/i);
-  if (numeric) { order_number = numeric[1]; } else {
-    const alpha = hay.match(/(?:order|#)\s*#?([A-Za-z0-9][A-Za-z0-9-]{4,})\b/i);
-    if (alpha) { order_number = alpha[1]; }
+  // Numeric candidates only (RUN5 defect, 2026-12-26): the old
+  // alphanumeric fallback treated the word after "order" as a
+  // candidate, so "I placed an order recently..." extracted
+  // "recently", ran a doomed lookup, and produced an owner
+  // "order not found" alert plus a junk draft. A candidate must
+  // be digits — "#1001", "order 1001", "order number 1001",
+  // "order #1001", or a bare digit string. Pure-letter words are
+  // never candidates; with no candidate the caller takes the
+  // no-order-ref skip (no lookup, no draft, no alert).
+  const anchored = hay.match(/(?:order\s*(?:number|no\.?)?\s*:?\s*#?|#\s*)(\d{4,8})\b/i);
+  if (anchored) { order_number = anchored[1]; } else {
+    const bare = hay.match(/(?<![\d.])(\d{4,8})(?![\d.])/);
+    if (bare) { order_number = bare[1]; }
   }
   return { subject, from: item.from || '', normalized_body: normalized, order_number };
 }
