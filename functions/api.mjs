@@ -2419,17 +2419,23 @@ async function handleExecutionWebhook(request, env, topic) {
     if (!automationEnabled(state, 'E')) {
       return json({ ok: true, executed: false, reason: 'automation-off' });
     }
-    const dedupKey = `exec:${shop}:checkouts:${entityId}:E`;
-    if (entityId && (await env.OAUTH_STORE.get(dedupKey))) {
+    // The dedup entity is the checkout's derived identity, NOT
+    // payload.id: production checkouts payloads carry no usable id
+    // (see checkoutIdentityOf), so keying on payload.id left this key
+    // permanently disengaged.
+    const coId = checkoutIdentityOf(payload);
+    const dedupKey = `exec:${shop}:checkouts:${coId}:E`;
+    if (coId && (await env.OAUTH_STORE.get(dedupKey))) {
       return json({ ok: true, executed: false, reason: 'duplicate' });
     }
     try {
       const enq = await enqueueCheckoutJob(env, shop, payload);
       if (!enq.executed) {
-        console.log(`exec webhook topic=${topic} shop=${shop} E skipped=${enq.reason}`);
+        console.log(`exec webhook topic=${topic} shop=${shop} E skipped=${enq.reason} checkout=${enq.checkoutId || ''}`);
         return json({ ok: true, executed: false, reason: enq.reason });
       }
-      if (entityId) await env.OAUTH_STORE.put(dedupKey, '1', { expirationTtl: 3600 });
+      if (coId) await env.OAUTH_STORE.put(dedupKey, '1', { expirationTtl: 3600 });
+      console.log(`exec webhook topic=${topic} shop=${shop} E queued checkout=${enq.checkoutId} rawId=${payload.id ? 'present' : 'empty'}`);
       return json({ ok: true, executed: true, queued: true });
     } catch (e) {
       console.log(`exec webhook topic=${topic} shop=${shop} error=${String(e?.message ?? e).slice(0, 200)}`);
@@ -3823,13 +3829,43 @@ const RECOVERY_SCHEMA_GEMINI = {
   required: ['email_1_subject', 'email_1_body', 'email_2_subject', 'email_2_body'],
 };
 
-// Checkout Facts, verbatim logic.
+// A checkout's stable identity. Production evidence (2026-12-26,
+// FIX-E2): the checkouts/create|update payloads delivered to this
+// backend carry NO usable `id` — every E job in the Netlify function
+// logs shows checkout= empty. With checkout_id '' for everyone, the
+// enrolment dedupe collapsed: the handler's KV dedup key (which needs
+// a non-empty entityId) never engaged, and the jobs-list check treated
+// ANY already-queued job as the same checkout, so a checkout that
+// arrived while another job was queued was refused as 'duplicate',
+// never enrolled, and never emailed (Recheck Four incident: the
+// cart-run4 checkout's updates at 16:23–16:24 all hit the still-queued
+// draft-order job). Identity therefore comes from fields the payload
+// provably carries: the raw id when present, else the checkout token
+// embedded in the abandoned-checkout URL (unique per checkout, stable
+// across the create/update deliveries of the same checkout), else the
+// payload's own token fields, else an email+timestamp composite (the
+// email is always present by the time enrolment is attempted).
+function checkoutIdentityOf(item) {
+  if (!item || typeof item !== 'object') return '';
+  if (item.id !== undefined && item.id !== null && String(item.id) !== '') return String(item.id);
+  const url = String(item.abandoned_checkout_url || '');
+  const m = url.match(/\/checkouts\/([^/?#]+)/);
+  if (m) return 'tok:' + m[1];
+  if (item.token) return 'tok:' + String(item.token);
+  if (item.cart_token) return 'cart:' + String(item.cart_token);
+  const email = String(item.email || '').trim().toLowerCase();
+  const ts = String(item.created_at || item.updated_at || '');
+  if (email || ts) return 'cmp:' + email + '|' + ts;
+  return '';
+}
+
+// Checkout Facts, verbatim logic (checkout_id via checkoutIdentityOf).
 function checkoutFacts(item) {
   const line_items = item.line_items || [];
   const items_summary = line_items.map((li) => (li.title || '') + ' x' + (li.quantity || 1)).join('; ');
   const has_email = !!(item.email && String(item.email).includes('@'));
   const has_items = line_items.length > 0;
-  return { checkout_id: item.id || '', customer_email: item.email || '', customer_name: (item.customer && item.customer.first_name) || '', items_count: line_items.length, items_summary, checkout_total: item.total_price || '', currency: item.currency || 'USD', checkout_url: item.abandoned_checkout_url || '', abandoned_at: item.updated_at || item.created_at || '', has_email, has_items };
+  return { checkout_id: checkoutIdentityOf(item), customer_email: item.email || '', customer_name: (item.customer && item.customer.first_name) || '', items_count: line_items.length, items_summary, checkout_total: item.total_price || '', currency: item.currency || 'USD', checkout_url: item.abandoned_checkout_url || '', abandoned_at: item.updated_at || item.created_at || '', has_email, has_items };
 }
 
 function parseRecoveryEmails(item, facts) {
@@ -3912,14 +3948,14 @@ async function saveCheckoutJobs(env, shop, jobs) {
 
 async function enqueueCheckoutJob(env, shop, checkout) {
   const facts = checkoutFacts(checkout);
-  if (!facts.has_email || !facts.has_items) return { executed: false, reason: 'no-email-or-items' };
+  if (!facts.has_email || !facts.has_items) return { executed: false, reason: 'no-email-or-items', checkoutId: facts.checkout_id };
   const jobs = await readCheckoutJobs(env, shop);
   if (jobs.some((j) => String(j.checkoutId) === String(facts.checkout_id))) {
-    return { executed: false, reason: 'duplicate' };
+    return { executed: false, reason: 'duplicate', checkoutId: facts.checkout_id };
   }
   jobs.push({ checkoutId: facts.checkout_id, facts, stage: 'email1', dueAt: Date.now() + 30 * 60 * 1000, draft: null });
   await saveCheckoutJobs(env, shop, jobs);
-  return { executed: true, queued: true, stage: 'email1' };
+  return { executed: true, queued: true, stage: 'email1', checkoutId: facts.checkout_id };
 }
 
 async function checkOrderPlaced(env, shop, facts) {
