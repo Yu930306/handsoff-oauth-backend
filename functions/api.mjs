@@ -2403,7 +2403,7 @@ async function handleExecutionWebhook(request, env, topic) {
     const iOn = automationEnabled(state, 'I');
     const out = { ok: true, ...aResult };
     if (iOn) out.also = { I: await runOne('I') };
-    console.log(`exec webhook topic=${topic} shop=${shop} A=${JSON.stringify(aResult).slice(0, 120)} I=${iOn ? 'on' : 'off'}`);
+    console.log(`exec webhook topic=${topic} shop=${shop} A=${JSON.stringify(aResult).slice(0, 120)} I=${iOn ? JSON.stringify(out.also?.I ?? null).slice(0, 120) : 'off'}`);
     return json(out);
   }
 
@@ -3803,7 +3803,7 @@ function buildDiscountQrFields({ base, discountCode, discountPercent, discountDa
 // equivalent because its executions are already running).
 // ---------------------------------------------------------------------
 
-const ORDERS_BY_EMAIL_QUERY_E = 'query OrdersByEmail($q: String!) { orders(first: 1, query: $q) { edges { node { id name } } } }';
+const ORDERS_BY_EMAIL_QUERY_E = 'query OrdersByEmail($q: String!) { orders(first: 10, query: $q) { edges { node { id name email createdAt } } } }';
 
 const RECOVERY_SYSTEM_PROMPT = `PROMPT v1.0 — Cart Recovery Emails
 
@@ -3923,9 +3923,36 @@ async function enqueueCheckoutJob(env, shop, checkout) {
 }
 
 async function checkOrderPlaced(env, shop, facts) {
-  const q = 'email:' + facts.customer_email + ' AND created_at:>' + facts.abandoned_at;
-  const resp = await shopifyGraphQL(env, shop, ORDERS_BY_EMAIL_QUERY_E, { q });
-  return (resp?.data?.orders?.edges?.length || 0) > 0;
+  // Ask Shopify only for CANDIDATE orders under this email and decide
+  // here, in code. The old version interpolated the raw email and the
+  // raw ISO timestamp into a single search string
+  // ('email:<addr> AND created_at:><ts>') and trusted any hit. Shopify's
+  // search parser mangles values containing characters such as '-':
+  // in the 2026-12-26 Recheck One C incident the hyphenated checkout
+  // email 'jesusyhy+cart-onec@…' matched an unrelated EARLIER order
+  // placed under a different plus-alias of the same base address, so
+  // the recovery job was silently dropped as recovered-skip and no
+  // recovery email was ever sent. An order now counts as "placed" iff
+  // its email equals the checkout email exactly (full string,
+  // case-insensitive, NO plus-tag stripping or other normalisation)
+  // AND it was created after the checkout was abandoned. Returns the
+  // matched order name, or false.
+  const email = String(facts.customer_email || '').trim().toLowerCase();
+  if (!email) return false;
+  const resp = await shopifyGraphQL(env, shop, ORDERS_BY_EMAIL_QUERY_E, { q: 'email:' + email });
+  const edges = resp?.data?.orders?.edges || [];
+  const sinceMs = Date.parse(facts.abandoned_at || '');
+  for (const edge of edges) {
+    const node = edge?.node || {};
+    const orderEmail = String(node.email || '').trim().toLowerCase();
+    if (!orderEmail || orderEmail !== email) continue;
+    if (Number.isFinite(sinceMs)) {
+      const createdMs = Date.parse(node.createdAt || '');
+      if (Number.isFinite(createdMs) && createdMs <= sinceMs) continue;
+    }
+    return node.name || true;
+  }
+  return false;
 }
 
 async function processCheckoutJobs(env, shop, state, now) {
@@ -3942,7 +3969,8 @@ async function processCheckoutJobs(env, shop, state, now) {
     }
     try {
       if (job.stage === 'email1') {
-        if (await checkOrderPlaced(env, shop, job.facts)) { console.log(`exec E shop=${shop} checkout=${job.checkoutId} outcome=recovered-skip`); continue; } // recovered — done
+        const placed1 = await checkOrderPlaced(env, shop, job.facts);
+        if (placed1) { console.log(`exec E shop=${shop} checkout=${job.checkoutId} outcome=recovered-skip order=${placed1}`); continue; } // recovered — done
         const userText = `Customer first name: ${job.facts.customer_name}\nCustomer email: ${job.facts.customer_email}\nCart items: ${job.facts.items_summary}\nCart total: ${job.facts.checkout_total} ${job.facts.currency}\nCheckout URL: ${job.facts.checkout_url}`;
         const draft = await aiOrTemplate(
           env,
@@ -3964,7 +3992,8 @@ async function processCheckoutJobs(env, shop, state, now) {
         console.log(`exec E shop=${shop} checkout=${job.checkoutId} outcome=email1-sent to=${job.facts.customer_email}`);
         remaining.push({ ...job, stage: 'email2', dueAt: now + 2 * 24 * 60 * 60 * 1000, draft: { email_2_subject: draft.email_2_subject, email_2_body: draft.email_2_body } });
       } else if (job.stage === 'email2') {
-        if (await checkOrderPlaced(env, shop, job.facts)) { console.log(`exec E shop=${shop} checkout=${job.checkoutId} outcome=recovered-skip-2`); continue; } // recovered — done
+        const placed2 = await checkOrderPlaced(env, shop, job.facts);
+        if (placed2) { console.log(`exec E shop=${shop} checkout=${job.checkoutId} outcome=recovered-skip-2 order=${placed2}`); continue; } // recovered — done
         await sendMail(env, { to: job.facts.customer_email, subject: job.draft.email_2_subject, text: job.draft.email_2_body });
         console.log(`exec E shop=${shop} checkout=${job.checkoutId} outcome=email2-sent to=${job.facts.customer_email}`);
       }
