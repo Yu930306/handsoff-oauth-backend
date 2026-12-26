@@ -2867,7 +2867,7 @@ async function executeTokenRefresher(env, shop, state) {
 // Workflow G — Inventory Alert + Supplier Email
 // ---------------------------------------------------------------------
 
-const INVENTORY_LEVELS_QUERY = 'query InventoryLevels { products(first: 50) { edges { node { id title vendor variants(first: 20) { edges { node { id sku title inventoryQuantity inventoryItem { tracked } } } } } } }';
+const INVENTORY_LEVELS_QUERY = 'query InventoryLevels { products(first: 50) { edges { node { id title vendor variants(first: 20) { edges { node { id sku title inventoryQuantity inventoryItem { tracked } } } } } } } }';
 
 const SUPPLIER_SYSTEM_PROMPT = `PROMPT v1.0 — Supplier Restock Email
 
@@ -2965,7 +2965,19 @@ function buildSupplierEmailFromTemplate(input, facts) {
 async function executeInventoryAlert(env, shop, state) {
   const threshold = seamNum(state, 'lowStockCount', 10);
   const inv = await shopifyGraphQL(env, shop, INVENTORY_LEVELS_QUERY);
-  if (!inv) return { executed: false, reason: 'inventory-lookup-failed' };
+  // FIX-G (2026-12-27): a GraphQL error body (e.g. PARSE_ERROR) is a
+  // truthy object carrying `errors` and no `data`. The old code only
+  // rejected a null response, so an unparseable query fell through
+  // and computeLowStock silently reported lowStock:0 — Shopify never
+  // executed the query at all (Dev Dashboard log, request
+  // 7b64cb5f-…-1798308839: PARSE_ERROR on API 2026-10; the shipped
+  // INVENTORY_LEVELS_QUERY was missing one closing brace). Treat
+  // errors / missing data as a lookup failure and log it; never
+  // report it as "no low stock".
+  if (!inv || inv.errors || !inv.data) {
+    console.log(`exec G shop=${shop} inventory-lookup-failed errors=${JSON.stringify(inv && inv.errors ? inv.errors : null).slice(0, 300)}`);
+    return { executed: false, reason: 'inventory-lookup-failed' };
+  }
   const computed = computeLowStock(inv, threshold);
   if (computed.low_stock_count === 0) return { executed: true, lowStock: 0 };
   // Alert Low Stock (owner) fires before the supplier chain, as wired.
