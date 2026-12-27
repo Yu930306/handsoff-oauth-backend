@@ -2551,8 +2551,8 @@ async function appendSentLog(env, shop, wf, entry) {
   await env.OAUTH_STORE.put(`sentlog:${shop}:${wf}`, JSON.stringify(rows.slice(-500)));
 }
 
-async function readTickState(env, shop) {
-  const raw = await env.OAUTH_STORE.get(`tickstate:${shop}`);
+async function readTickState(env, shop, scope = '') {
+  const raw = await env.OAUTH_STORE.get(`tickstate:${scope}${shop}`);
   if (!raw) return { runs: {} };
   try {
     const s = JSON.parse(raw);
@@ -2562,10 +2562,20 @@ async function readTickState(env, shop) {
   }
 }
 
-async function markTickRun(env, shop, key, ts) {
-  const s = await readTickState(env, shop);
+async function markTickRun(env, shop, key, ts, scope = '') {
+  const s = await readTickState(env, shop, scope);
   s.runs[key] = ts;
-  await env.OAUTH_STORE.put(`tickstate:${shop}`, JSON.stringify(s));
+  await env.OAUTH_STORE.put(`tickstate:${scope}${shop}`, JSON.stringify(s));
+}
+
+// Undo a claim made by markTickRun (claim-before-run in runTickForShop):
+// restores the leg's previous mark, or removes it when there was none,
+// so a leg whose execution threw stays due for the next tick.
+async function restoreTickRun(env, shop, key, prev, scope = '') {
+  const s = await readTickState(env, shop, scope);
+  if (prev === undefined) delete s.runs[key];
+  else s.runs[key] = prev;
+  await env.OAUTH_STORE.put(`tickstate:${scope}${shop}`, JSON.stringify(s));
 }
 
 async function listInstalledShops(env) {
@@ -2965,7 +2975,7 @@ function buildSupplierEmailFromTemplate(input, facts) {
   return { supplier_email: facts.supplier_email, email_subject, email_body, low_stock_count: lowStock.length, parse_error: false, parse_error_message: '', fallback_used: true, fallback_reason: fallbackReasonOf(input) };
 }
 
-async function executeInventoryAlert(env, shop, state) {
+async function executeInventoryAlert(env, shop, state, now = Date.now(), scope = '') {
   const threshold = seamNum(state, 'lowStockCount', 10);
   const inv = await shopifyGraphQL(env, shop, INVENTORY_LEVELS_QUERY);
   // FIX-G (2026-12-27): a GraphQL error body (e.g. PARSE_ERROR) is a
@@ -2983,15 +2993,31 @@ async function executeInventoryAlert(env, shop, state) {
   }
   const computed = computeLowStock(inv, threshold);
   if (computed.low_stock_count === 0) return { executed: true, lowStock: 0 };
+  // Per-recipient send guard (2026-12-27): when a send throws AFTER
+  // another mail in this leg already went out, the tick rolls the
+  // leg's run mark back and retries the whole leg. Without a guard
+  // the retry re-sends the finished mail (reproduced in
+  // test-tick-scope S9). G's sends are recorded in the sentlog under
+  // the leg's own schedule period at the tick's clock (day / 12h /
+  // ISO week), so a retry inside the same period skips finished
+  // recipients and only attempts the missing ones, while the next
+  // legitimate period sends normally. Same pattern as F/I/K.
+  const gSchedule = scheduleOf(state, 'G');
+  const gPeriod = `${scope}` + (gSchedule === 'Every 12 hours' ? `12h:${Math.floor(now / (12 * 60 * 60 * 1000))}` : gSchedule === 'Daily' ? `day:${utcDayKey(now)}` : `week:${isoWeekKey(now)}`);
+  const gLogRes = await readSentLogSafe(env, shop, 'G');
+  const gSent = (kind) => gLogRes.ok && gLogRes.rows.some((r) => r && r.kind === kind && r.period === gPeriod);
   // Alert Low Stock (owner) fires before the supplier chain, as wired.
-  await alertOwner(
-    env,
-    state,
-    `Low stock: ${computed.low_stock[0].product_title} (${computed.low_stock_count} SKU(s))`,
-    'Workflow G — Low stock detected.\n' +
-      computed.low_stock.map((s) => '- ' + s.product_title + ' | SKU ' + s.sku + ' | ' + s.stock_on_hand + ' on hand').join('\n') +
-      `\nBelow the low-stock line of ${computed.low_stock_threshold} units. Reorder before these run out.`,
-  );
+  if (!gSent('owner')) {
+    const ownerRes = await alertOwner(
+      env,
+      state,
+      `Low stock: ${computed.low_stock[0].product_title} (${computed.low_stock_count} SKU(s))`,
+      'Workflow G — Low stock detected.\n' +
+        computed.low_stock.map((s) => '- ' + s.product_title + ' | SKU ' + s.sku + ' | ' + s.stock_on_hand + ' on hand').join('\n') +
+        `\nBelow the low-stock line of ${computed.low_stock_threshold} units. Reorder before these run out.`,
+    );
+    if (ownerRes && ownerRes.ok) await appendSentLog(env, shop, 'G', { kind: 'owner', period: gPeriod, timestamp: new Date(now).toISOString() });
+  }
   const facts = {
     supplier_email: seamStr(state, 'supplierEmail', 'PASTE-YOUR-SUPPLIER-EMAIL-HERE'),
     supplier_name: seamStr(state, 'supplierName', 'Supplier'),
@@ -3017,11 +3043,15 @@ async function executeInventoryAlert(env, shop, state) {
     await alertOwner(env, state, 'Workflow G — Gmail Send Supplier Email failed.', 'Workflow G — Gmail Send Supplier Email failed.\nThe supplier draft was ready but the send returned no message ID.\nCheck the Gmail credential and the supplier address in the Supplier Email node, then re-run.');
     return { executed: false, reason: 'supplier-not-configured', lowStock: computed.low_stock_count };
   }
+  if (gSent('supplier')) {
+    return { executed: true, lowStock: computed.low_stock_count, supplierEmailed: true, deduped: true };
+  }
   const sent = await sendMail(env, { to: facts.supplier_email, subject: draft.email_subject, text: draft.email_body });
   if (!sent.ok) {
     await alertOwner(env, state, 'Workflow G — Gmail Send Supplier Email failed.', 'Workflow G — Gmail Send Supplier Email failed.\nThe supplier draft was ready but the send returned no message ID.\nCheck the Gmail credential and the supplier address in the Supplier Email node, then re-run.');
     return { executed: false, reason: sent.reason || 'send-failed', lowStock: computed.low_stock_count };
   }
+  await appendSentLog(env, shop, 'G', { kind: 'supplier', period: gPeriod, timestamp: new Date(now).toISOString() });
   return { executed: true, lowStock: computed.low_stock_count, supplierEmailed: true };
 }
 
@@ -3184,11 +3214,19 @@ async function executeWeeklyReport(env, shop, state, now) {
   // Workflow H's "Alert AI Failed" node is dead in the source JSON
   // (no incoming connection) — not sent, as in the original.
   const text = report.headline + '\n\nRevenue: $' + report.revenue + ' (' + (report.vs_last_week_pct >= 0 ? '+' : '') + report.vs_last_week_pct + '% vs last week) · Orders: ' + report.orders + ' · Average order value: $' + report.aov + '\n\nWhat happened:\n' + report.insights.map((i) => '• ' + i).join('\n') + '\n\nDo this week:\n' + report.actions.map((a) => '• ' + a).join('\n') + '\n\nTop products:\n' + report.top_products.map((t) => '• ' + t).join('\n');
+  // Per-event send guard (2026-12-27 audit): H had no sentlog —
+  // only the tickstate mark prevented a duplicate report on retry.
+  const hWeek = isoWeekKey(now);
+  const hLog = await readSentLogSafe(env, shop, 'H');
+  if (hLog.ok && hLog.rows.some((r) => r && r.week === hWeek)) {
+    return { executed: true, weekStart: report.week_start, deduped: true };
+  }
   const sent = await sendMail(env, { to: settings.report_email, subject: 'Weekly report — ' + settings.store_name + ' — week of ' + report.week_start, text });
   if (!sent.ok) {
     await alertOwner(env, state, 'Workflow H — Gmail Send Report Email failed.', 'Workflow H — Gmail Send Report Email failed.\nThe weekly report was ready but the send returned no message ID.\nCheck the Gmail credential and the report address in the Report Settings node, then re-run.');
     return { executed: false, reason: sent.reason || 'send-failed' };
   }
+  await appendSentLog(env, shop, 'H', { week: hWeek, week_start: report.week_start, timestamp: new Date(now).toISOString(), email_sent: 'true', status: 'sent' });
   return { executed: true, weekStart: report.week_start };
 }
 
@@ -3312,10 +3350,18 @@ async function executeReviewInvites(env, shop, state, now) {
   }
   const list = buildReviewList(adapted, now, seamStr(state, 'reviewAfterDeliveryDays', '__REVIEW_AFTER_DELIVERY_DAYS__'), seamStr(state, 'reviewDays', '__REVIEW_DAYS__'));
   const storeName = await resolveStoreName(env, shop, state);
+  // Per-order send guard (2026-12-27 audit): the invite list is
+  // rebuilt from the orders query on every run and does not consult
+  // the sentlog, so a same-day retry after a mid-loop failure would
+  // re-invite every order already mailed. The log written below is
+  // the record — skip orders already marked sent.
+  const fLogRows = await readSentLog(env, shop, 'F');
+  const alreadyInvited = new Set(fLogRows.filter((r) => r && r.status === 'sent').map((r) => String(r.order_number || '')));
   let sent = 0;
   let failed = 0;
   let skipped = 0;
   for (const item of list) {
+    if (alreadyInvited.has(String(item.order_number || ''))) { skipped++; continue; }
     if (item.no_orders) continue;
     // No customer email (order placed without one): there is
     // nobody to invite. Skipping quietly beats a doomed send to
@@ -3573,7 +3619,16 @@ async function executeReviewWeeklySummary(env, shop, state, now) {
   // Workflow F's "Alert AI Failed" node is dead in the source JSON —
   // not sent, as in the original.
   const text = `Weekly review summary (${summary.week_start} to today)\nReplies: ${summary.replies_count} · Positive: ${summary.positive_count} · Negative: ${summary.negative_count}\n\n${summary.summary}\n\nTop issues:\n${summary.top_issues.map((i) => '• ' + i).join('\n')}\n\nNext steps:\n${summary.action_items.map((a) => '• ' + a).join('\n')}`;
+  // Per-event send guard (2026-12-27 audit): this leg had no
+  // sentlog at all — only the tickstate mark stood between a retry
+  // and a duplicate summary. Record per ISO week, skip if present.
+  const sumWeek = isoWeekKey(now);
+  const sumLog = await readSentLogSafe(env, shop, 'F');
+  if (sumLog.ok && sumLog.rows.some((r) => r && r.kind === 'summary' && r.week === sumWeek)) {
+    return { executed: true, deduped: true, replies: summary.replies_count };
+  }
   const sent = await sendMail(env, { to: notifyEmailOf(state), subject: 'Weekly review summary', text });
+  if (sent.ok) await appendSentLog(env, shop, 'F', { kind: 'summary', week: sumWeek, timestamp: new Date(now).toISOString(), email_sent: 'true', status: 'sent' });
   return { executed: sent.ok, reason: sent.ok ? undefined : sent.reason, replies: summary.replies_count };
 }
 
@@ -3713,12 +3768,19 @@ async function executeCustomerRetention(env, shop, state, now) {
   });
   const rows = buildRetentionList({ data: { orders: { edges: keptEdges } } });
   const storeName = await resolveStoreName(env, shop, state);
+  // Per-order send guard (2026-12-27 audit): L's only dedup was
+  // its 21-day query window plus the tickstate mark — a same-day
+  // retry after a mid-loop throw re-mailed every customer already
+  // sent. Skip orders already recorded sent in L's sentlog.
+  const lLog = await readSentLogSafe(env, shop, 'L');
+  const lSent = new Set(lLog.ok ? lLog.rows.filter((r) => r && r.status === 'sent').map((r) => String(r.order_number || '')) : []);
   let emailed = 0;
   let vipTagged = 0;
   let skipped = 0;
   for (const row of rows) {
     const facts = retentionFacts(row, state, storeName);
     if (facts.repurchased || facts.no_orders) { skipped++; continue; }
+    if (lSent.has(String(facts.order_number || ''))) { skipped++; continue; }
     // No customer email: nobody to write to. Skip before drafting
     // instead of generating a draft and then mailing the owner a
     // misleading "send failed" alert (adversarial sweep, 2026-12-26).
@@ -3745,6 +3807,7 @@ async function executeCustomerRetention(env, shop, state, now) {
       skipped++;
       continue;
     }
+    await appendSentLog(env, shop, 'L', { order_number: facts.order_number, customer_email: facts.customer_email, status: 'sent', email_sent: 'true', timestamp: new Date(now).toISOString() });
     emailed++;
     if ((draft.lifetime_spent || 0) >= 300 && facts.customer_id_numeric) {
       const tags = ((facts.existing_tags) ? facts.existing_tags + ', ' : '') + 'VIP-member';
@@ -4023,7 +4086,14 @@ async function enqueueCheckoutJob(env, shop, checkout) {
   if (jobs.some((j) => String(j.checkoutId) === String(facts.checkout_id))) {
     return { executed: false, reason: 'duplicate', checkoutId: facts.checkout_id };
   }
-  jobs.push({ checkoutId: facts.checkout_id, facts, stage: 'email1', dueAt: Date.now() + 30 * 60 * 1000, draft: null });
+  const job = { checkoutId: facts.checkout_id, facts, stage: 'email1', dueAt: Date.now() + 30 * 60 * 1000, draft: null };
+  // Tag the job with the test round that currently owns this shop,
+  // if any (2026-12-27): processCheckoutJobs drops round-tagged jobs
+  // whose round is no longer active, so a voided/expired round's
+  // backlog can never flow back as production mail.
+  const rec = await readTickRound(env);
+  if (rec && rec.status === 'active' && rec.shop === shop && Date.now() <= rec.expiresAt) job.round = rec.round;
+  jobs.push(job);
   await saveCheckoutJobs(env, shop, jobs);
   return { executed: true, queued: true, stage: 'email1', checkoutId: facts.checkout_id };
 }
@@ -4064,11 +4134,22 @@ async function checkOrderPlaced(env, shop, facts) {
 async function processCheckoutJobs(env, shop, state, now) {
   const jobs = await readCheckoutJobs(env, shop);
   if (jobs.length === 0) return { processed: 0 };
+  // Round-tagged jobs (enrolled while a test round owned this shop)
+  // may only be advanced by that same round. Once the round is
+  // void, expired or replaced, its backlog is dropped — test mail
+  // must never flow back into the production stream.
+  const roundRec = await readTickRound(env);
+  const roundActiveFor = (rid) => !!(roundRec && roundRec.status === 'active' && roundRec.round === rid && roundRec.shop === shop && Date.now() <= roundRec.expiresAt);
   const remaining = [];
   let processed = 0;
-  for (const job of jobs) {
+  for (let ji = 0; ji < jobs.length; ji++) {
+    const job = jobs[ji];
     if (job.dueAt > now) { remaining.push(job); continue; }
     processed++;
+    if (job.round && !roundActiveFor(job.round)) {
+      console.log(`exec E shop=${shop} checkout=${job.checkoutId} dropped=stale-round round=${job.round}`);
+      continue;
+    }
     if (!automationEnabled(state, 'E')) {
       console.log(`exec E shop=${shop} checkout=${job.checkoutId} dropped=automation-off`);
       continue;
@@ -4116,6 +4197,10 @@ async function processCheckoutJobs(env, shop, state, now) {
       console.log(`exec E shop=${shop} checkout=${job.checkoutId} error=${String(e?.message ?? e).slice(0, 200)}`);
       remaining.push(job);
     }
+    // Persist after EACH processed job (2026-12-27 audit): with a
+    // single batch-end save, a crash mid-batch re-sent every mail
+    // already sent in this batch on the next tick.
+    await saveCheckoutJobs(env, shop, [...remaining, ...jobs.slice(ji + 1)]);
   }
   await saveCheckoutJobs(env, shop, remaining);
   return { processed };
@@ -4677,6 +4762,14 @@ async function executeWeeklyAcquisition(env, shop, state, now) {
   if (!cap.cap_ok) {
     await alertOwner(env, state, 'Workflow K — weekly pack send paused (outreach cap).', 'Workflow K — weekly pack send paused.\n' + (cap.cap_error === 'lookup_failed' ? 'The Sheets log could not be read, so today\'s sent count is unknown (fail-closed: nothing was sent). Check the Google Sheets credential and the Acquisition Loop tab, then re-run.' : ('Daily outreach cap reached: ' + cap.sent_today + ' of ' + cap.outreach_daily_cap + ' acquisition emails were already sent today, so this weekly pack was NOT sent. Raise the cap in the Set - Outreach Config node, or wait until tomorrow.')) + '\nProduct: ' + (product.title || '') + '.');
     return { executed: false, reason: 'cap', capError: cap.cap_error };
+  }
+  // Per-event send guard (2026-12-27 audit): the sentlog was only
+  // counted for the daily cap, never checked for THIS product+week,
+  // so a retry after a throw between send and append could re-send
+  // the same weekly pack. Skip when this product already went out
+  // in the same ISO week.
+  if (ok && rows.some((r) => r && r.product_id === acq.featured_product_id && r.email_sent === 'true' && isoWeekKey(Date.parse(r.timestamp)) === isoWeekKey(now))) {
+    return { executed: true, deduped: true };
   }
   // Discount gate. Unlike workflow I, a failed discount BLOCKS the
   // pack in K. When the buyer discount settings are incomplete (the
@@ -5940,14 +6033,14 @@ async function runInboundEmailWorkflow(env, shop, workflow, message, knownState)
 // the message read (the UNREAD label is removed). Shops with C and
 // D both off are not even listed; a message whose dispatch errors
 // stays unread and is retried on a later tick.
-export async function pollStoreInbox(env) {
+export async function pollStoreInbox(env, onlyShop = '', excludeShop = '') {
   const creds = await resolveGmailCredentials(env);
   if (!creds) return { skipped: 'mail-not-configured' };
   const details = [];
   let listed = 0;
   let processed = 0;
   try {
-    const shops = await listInstalledShops(env);
+    const shops = (onlyShop ? [onlyShop] : await listInstalledShops(env)).filter((s) => s !== excludeShop);
     for (const shop of shops) {
       try {
         if (!(await hasInstallRecord(env.OAUTH_STORE, shop))) continue;
@@ -6086,46 +6179,75 @@ async function handleInboundEmail(request, env) {
 
 const TICK_WORKFLOWS = ['0', 'G', 'H', 'K', 'L'];
 
-async function runTickForShop(env, shop, now) {
+// In-process per-shop tick lock (2026-12-27): serializes overlapping
+// ticks for the same shop inside one runtime instance, so the
+// claim-before-run marks below are observed by the next tick before
+// it evaluates due-ness. Cross-instance overlap still relies on the
+// claim marks alone; the KV store has no atomic compare-and-set.
+const tickLocks = new Map();
+async function runTickForShop(env, shop, now, scope = '') {
+  const key = `${scope}${shop}`;
+  const prev = tickLocks.get(key) || Promise.resolve();
+  let release;
+  const cur = new Promise((r) => { release = r; });
+  tickLocks.set(key, prev.then(() => cur));
+  await prev;
+  try {
+    return await runTickForShopLocked(env, shop, now, scope);
+  } finally {
+    release();
+  }
+}
+
+async function runTickForShopLocked(env, shop, now, scope = '') {
   const installed = await hasInstallRecord(env.OAUTH_STORE, shop);
   if (!installed) return { shop, skipped: 'not-installed' };
   const state = await loadAppState(env.OAUTH_STORE, shop);
-  const tickState = (await readTickState(env, shop)).runs;
   const ran = {};
-  const due = async (id, isDue) => {
-    if (!automationEnabled(state, id)) return false;
-    return isDue(tickState[id]);
+  // Claim-before-run (2026-12-27): re-read the run marks fresh for
+  // every leg, stamp the leg's mark BEFORE executing, and roll the
+  // mark back when execution throws (the leg then stays due, exactly
+  // as when the mark was written after a successful return). Two
+  // overlapping ticks can no longer both pass the same leg's due
+  // check for the whole execution window; the residual race is the
+  // KV read->write gap (the store offers no atomic compare-and-set).
+  // `scope` isolates simulation marks ('sim:') from production ones.
+  const tryRun = async (key, isDue, exec) => {
+    const fresh = (await readTickState(env, shop, scope)).runs;
+    if (!isDue(fresh[key])) return undefined;
+    const prev = fresh[key];
+    await markTickRun(env, shop, key, now, scope);
+    try {
+      return await exec();
+    } catch (e) {
+      await restoreTickRun(env, shop, key, prev, scope);
+      throw e;
+    }
   };
   try {
-    if (await due('0', (last) => scheduleDue(scheduleOf(state, '0'), last, now))) {
-      ran['0'] = await executeTokenRefresher(env, shop, state);
-      await markTickRun(env, shop, '0', now);
+    if (automationEnabled(state, '0')) {
+      const r = await tryRun('0', (last) => scheduleDue(scheduleOf(state, '0'), last, now), () => executeTokenRefresher(env, shop, state));
+      if (r !== undefined) ran['0'] = r;
     }
     // Workflow F: the daily review-invite and reminder legs run daily
     // while F is on; the weekly summary leg follows F's saved
     // schedule (Weekly Mon/Fri).
     if (automationEnabled(state, 'F')) {
-      if (dailyDue(tickState['F:invites'], now)) {
-        ran['F:invites'] = await executeReviewInvites(env, shop, state, now);
-        await markTickRun(env, shop, 'F:invites', now);
-      }
-      if (dailyDue(tickState['F:reminders'], now)) {
-        ran['F:reminders'] = await executeReviewReminders(env, shop, state, now);
-        await markTickRun(env, shop, 'F:reminders', now);
-      }
-      if (scheduleDue(scheduleOf(state, 'F'), tickState['F:summary'], now)) {
-        ran['F:summary'] = await executeReviewWeeklySummary(env, shop, state, now);
-        await markTickRun(env, shop, 'F:summary', now);
-      }
+      const ri = await tryRun('F:invites', (last) => dailyDue(last, now), () => executeReviewInvites(env, shop, state, now));
+      if (ri !== undefined) ran['F:invites'] = ri;
+      const rr = await tryRun('F:reminders', (last) => dailyDue(last, now), () => executeReviewReminders(env, shop, state, now));
+      if (rr !== undefined) ran['F:reminders'] = rr;
+      const rs = await tryRun('F:summary', (last) => scheduleDue(scheduleOf(state, 'F'), last, now), () => executeReviewWeeklySummary(env, shop, state, now));
+      if (rs !== undefined) ran['F:summary'] = rs;
     }
     for (const id of TICK_WORKFLOWS.slice(1)) {
-      if (await due(id, (last) => scheduleDue(scheduleOf(state, id), last, now))) {
-        if (id === 'G') ran.G = await executeInventoryAlert(env, shop, state);
-        else if (id === 'H') ran.H = await executeWeeklyReport(env, shop, state, now);
-        else if (id === 'K') ran.K = await executeWeeklyAcquisition(env, shop, state, now);
-        else if (id === 'L') ran.L = await executeCustomerRetention(env, shop, state, now);
-        await markTickRun(env, shop, id, now);
-      }
+      if (!automationEnabled(state, id)) continue;
+      const exec = id === 'G' ? () => executeInventoryAlert(env, shop, state, now, scope)
+        : id === 'H' ? () => executeWeeklyReport(env, shop, state, now)
+        : id === 'K' ? () => executeWeeklyAcquisition(env, shop, state, now)
+        : () => executeCustomerRetention(env, shop, state, now);
+      const r = await tryRun(id, (last) => scheduleDue(scheduleOf(state, id), last, now), exec);
+      if (r !== undefined) ran[id] = r;
     }
     if (automationEnabled(state, 'E') || true) {
       // processCheckoutJobs itself drops jobs when E is off; it is
@@ -6140,18 +6262,139 @@ async function runTickForShop(env, shop, now) {
   return { shop, ran };
 }
 
+// ---------------------------------------------------------------------
+// Tick round registry (2026-12-27, v2): the ONLY trusted basis for a
+// test tick. A round is opened through the secret-gated
+// /internal/tick-round endpoint by the executor that owns the round;
+// the record lives server-side (tickround:current) and names the
+// round id, its ONE designated test shop, an optional owner label and
+// an expiry. A tick request must present the same round id and shop.
+// An installed twin shop, a replayed old round, a voided or expired
+// round, or no round at all are all rejected before any side effect:
+// the request's self-report is never trusted on its own.
+// ---------------------------------------------------------------------
+const TICK_ROUND_KEY = 'tickround:current';
+const TICK_ROUND_DEFAULT_TTL_MS = 6 * 60 * 60 * 1000;
+
+// A shop may only ever be round-registered — and thereby skipped
+// by the production scheduler — when Shopify's own record says it
+// is a development/test store. The plan is read server-side with
+// the shop's stored access token at round-open time; a paid-plan
+// shop can never be shielded, whatever the request claims.
+const DEV_PLAN_NAMES = new Set(['partner_test', 'affiliate', 'staff']);
+async function getShopPlan(env, shop) {
+  try {
+    const res = await shopifyAdminFetch(env, shop, `/admin/api/${ADMIN_API_VERSION}/shop.json`, { method: 'GET' });
+    if (!res || !res.ok) return '';
+    const got = await res.json().catch(() => null);
+    return String(got?.shop?.plan_name || '');
+  } catch {
+    return '';
+  }
+}
+
+async function readTickRound(env) {
+  const raw = await env.OAUTH_STORE.get(TICK_ROUND_KEY);
+  if (!raw) return null;
+  try {
+    const r = JSON.parse(raw);
+    return r && typeof r === 'object' && typeof r.round === 'string' && typeof r.shop === 'string' ? r : null;
+  } catch {
+    return null;
+  }
+}
+
+async function handleTickRound(request, env) {
+  if (!env.TICK_SECRET) return json({ ok: false, code: 'TICK_NOT_CONFIGURED' }, 503);
+  const given = request.headers.get('x-tick-secret') || '';
+  if (!timingSafeEqual(given, env.TICK_SECRET)) return json({ ok: false, code: 'BAD_TICK_SECRET' }, 401);
+  const body = await readJson(request);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return json({ ok: false, code: 'TICK_BODY_INVALID' }, 400);
+  const round = typeof body.round === 'string' && body.round ? body.round : '';
+  if (!round) return json({ ok: false, code: 'ROUND_REQUIRED' }, 400);
+  if (body.action === 'open') {
+    const shop = typeof body.shop === 'string' && body.shop ? body.shop : '';
+    if (!shop) return json({ ok: false, code: 'SIM_SHOP_REQUIRED' }, 400);
+    const installed = await listInstalledShops(env);
+    if (!installed.includes(shop)) return json({ ok: false, code: 'SIM_SHOP_NOT_INSTALLED' }, 400);
+    const plan = await getShopPlan(env, shop);
+    if (!DEV_PLAN_NAMES.has(plan)) return json({ ok: false, code: 'SIM_SHOP_NOT_TEST_ELIGIBLE', plan: plan || 'unknown' }, 400);
+    const ttlMs = Number.isFinite(body.ttlMs) ? Number(body.ttlMs) : TICK_ROUND_DEFAULT_TTL_MS;
+    const rec = { round, shop, status: 'active', openedAt: Date.now(), expiresAt: Date.now() + ttlMs, openedBy: typeof body.by === 'string' ? body.by.slice(0, 80) : '' };
+    await env.OAUTH_STORE.put(TICK_ROUND_KEY, JSON.stringify(rec));
+    return json({ ok: true, round: rec }, 200);
+  }
+  if (body.action === 'void') {
+    const cur = await readTickRound(env);
+    if (!cur || cur.round !== round) return json({ ok: false, code: 'SIM_ROUND_MISMATCH' }, 400);
+    cur.status = 'void';
+    await env.OAUTH_STORE.put(TICK_ROUND_KEY, JSON.stringify(cur));
+    return json({ ok: true, round: cur }, 200);
+  }
+  return json({ ok: false, code: 'ROUND_ACTION_INVALID' }, 400);
+}
+
 async function handleTick(request, env) {
   if (!env.TICK_SECRET) return json({ ok: false, code: 'TICK_NOT_CONFIGURED' }, 503);
   const given = request.headers.get('x-tick-secret') || '';
   if (!timingSafeEqual(given, env.TICK_SECRET)) return json({ ok: false, code: 'BAD_TICK_SECRET' }, 401);
-  let body = {};
-  try {
-    body = (await readJson(request)) || {};
-  } catch {
-    body = {};
+  // Entry protocol (2026-12-27, v2): the trusted production scheduler
+  // sends NO body at all — that, and only that, is the normal
+  // all-shops path below. ANY request carrying a body is an explicit
+  // test request and is validated as one BEFORE any side effect: the
+  // body must be a JSON object with a finite numeric `now`, a `shop`,
+  // and the `round` id of the currently active server-side tick
+  // round, and the round record must name the same shop. Malformed
+  // bodies, missing or mistyped fields, unknown / void / expired
+  // rounds and shop mismatches are all rejected; a test request
+  // NEVER degrades to the all-shops path, and intent is never
+  // inferred from the clock. Valid test ticks run in the isolated
+  // 'sim:' tick-state namespace regardless of the offset size, so
+  // their clock, marks and dedup never touch production state.
+  const rawBody = await request.text().catch(() => '');
+  if (rawBody.trim().length > 0) {
+    let body;
+    try {
+      body = JSON.parse(rawBody);
+    } catch {
+      return json({ ok: false, code: 'TICK_BODY_INVALID' }, 400);
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return json({ ok: false, code: 'TICK_BODY_INVALID' }, 400);
+    const designated = typeof body.shop === 'string' && body.shop ? body.shop : '';
+    if (!designated) return json({ ok: false, code: 'SIM_SHOP_REQUIRED' }, 400);
+    if (!Number.isFinite(body.now)) return json({ ok: false, code: 'SIM_NOW_REQUIRED' }, 400);
+    const roundId = typeof body.round === 'string' && body.round ? body.round : '';
+    if (!roundId) return json({ ok: false, code: 'SIM_ROUND_REQUIRED' }, 400);
+    const rec = await readTickRound(env);
+    if (!rec) return json({ ok: false, code: 'SIM_NO_ACTIVE_ROUND' }, 400);
+    if (rec.round !== roundId) return json({ ok: false, code: 'SIM_ROUND_MISMATCH' }, 400);
+    if (rec.status !== 'active') return json({ ok: false, code: 'SIM_ROUND_VOID' }, 400);
+    if (Date.now() > rec.expiresAt) return json({ ok: false, code: 'SIM_ROUND_EXPIRED' }, 400);
+    if (rec.shop !== designated) return json({ ok: false, code: 'SIM_ROUND_SHOP_MISMATCH' }, 400);
+    const now = Number(body.now);
+    // Round-scoped state namespace: marks and per-event send logs
+    // are isolated per shop AND per round, so a later round testing
+    // the same simulated day is a fresh event scope, and nothing a
+    // round does can alias a production period key.
+    const result = await runTickForShop(env, designated, now, `sim:${roundId}:`);
+    let inboundMail;
+    try {
+      inboundMail = await pollStoreInbox(env, designated);
+    } catch (e) {
+      inboundMail = { ok: false, error: String(e?.message ?? e).slice(0, 200) };
+    }
+    return json({ ok: true, now, sim: true, round: roundId, shops: 1, results: [result], inboundMail }, 200);
   }
-  const now = Number.isFinite(body.now) ? Number(body.now) : Date.now();
-  const shops = await listInstalledShops(env);
+  const now = Date.now();
+  // Round isolation (2026-12-27): while a test round is active, its
+  // shop has exactly ONE execution source — the round's own test
+  // ticks. The production scheduler skips that shop entirely (legs
+  // and inbox poll), so the same test event can never be sent once
+  // per clock. Only development-plan shops can ever hold a round
+  // (enforced at open), so a real merchant shop is never skipped.
+  const rec = await readTickRound(env);
+  const roundShop = rec && rec.status === 'active' && Date.now() <= rec.expiresAt ? rec.shop : '';
+  const shops = (await listInstalledShops(env)).filter((s) => s !== roundShop);
   const results = [];
   for (const shop of shops) {
     results.push(await runTickForShop(env, shop, now));
@@ -6161,11 +6404,11 @@ async function handleTick(request, env) {
   // any failure is reported here and never fails the tick.
   let inboundMail;
   try {
-    inboundMail = await pollStoreInbox(env);
+    inboundMail = await pollStoreInbox(env, '', roundShop);
   } catch (e) {
     inboundMail = { ok: false, error: String(e?.message ?? e).slice(0, 200) };
   }
-  return json({ ok: true, now, shops: results.length, results, inboundMail }, 200);
+  return json({ ok: true, now, shops: results.length, skippedRoundShop: roundShop || undefined, results, inboundMail }, 200);
 }
 
 const PRIVACY_HTML = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>HandsOff \u2014 Privacy Policy</title>\n<style>\n  body { font-family: -apple-system, \"Segoe UI\", Roboto, Helvetica, Arial, sans-serif; max-width: 760px; margin: 40px auto; padding: 0 20px; color: #1a1a1a; line-height: 1.6; }\n  h1 { font-size: 26px; } h2 { font-size: 18px; margin-top: 28px; }\n  p, li { font-size: 15px; }\n</style>\n</head>\n<body>\n<h1>HandsOff \u2014 Privacy Policy</h1>\n<p>Last updated: December 24, 2026</p>\n\n<p>HandsOff is a Shopify store-automation service. This policy explains what data the HandsOff backend accesses through Google APIs, why, and how it is handled.</p>\n\n<h2>What we access</h2>\n<p>The HandsOff backend connects to a single Gmail mailbox operated by HandsOff itself (the service operator's mailbox). Using the Gmail API with the <em>gmail.modify</em> scope, the backend:</p>\n<ul>\n  <li>Sends store-automation emails from that mailbox \u2014 for example order alerts to store owners, abandoned-checkout recovery messages, review invitations, and supplier notices.</li>\n  <li>Reads incoming messages addressed to per-store addresses of that same mailbox (for example <em>mailbox+store-shopname@gmail.com</em>), so customer-service automations can process replies sent to a store's address. Messages addressed to other recipients are not processed.</li>\n  <li>Marks processed messages as read.</li>\n</ul>\n\n<h2>What we do not do</h2>\n<ul>\n  <li>We do not access any Gmail account other than the service operator's own mailbox.</li>\n  <li>We do not sell, rent, or share message content or email addresses with third parties for advertising.</li>\n  <li>We do not use Gmail data to train advertising or general-purpose AI models.</li>\n  <li>HandsOff's use of information received from Google APIs adheres to the Google API Services User Data Policy, including the Limited Use requirements.</li>\n</ul>\n\n<h2>Storage and retention</h2>\n<p>Email content is processed in memory to run the automations and is not stored permanently, except for short-lived processing records (such as message IDs used to prevent duplicate handling), which are retained only as long as needed for the automations to work. OAuth credentials for the operator mailbox are stored encrypted on our backend infrastructure.</p>\n\n<h2>Revocation and contact</h2>\n<p>Access can be revoked at any time from the Google account's third-party access page (myaccount.google.com/permissions). Questions about this policy: jesusyhy@gmail.com.</p>\n</body>\n</html>\n";
@@ -6364,6 +6607,9 @@ export async function handleFetch(request, env) {
     }
     if (method === 'POST' && pathname === '/internal/tick') {
       return handleTick(request, env);
+    }
+    if (method === 'POST' && pathname === '/internal/tick-round') {
+      return handleTickRound(request, env);
     }
     if (method === 'POST' && pathname === '/api/app/listing-ingest') {
       return handleListingIngest(request, env);
