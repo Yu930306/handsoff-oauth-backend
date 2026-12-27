@@ -710,8 +710,8 @@ function embeddedAppPage({ shop, clientId }) {
       `function show(id){var views=['view-loading','view-error','view-app'];for(var i=0;i<views.length;i++)$(views[i]).hidden=views[i]!==id;}` +
       `function fillSelect(sel,values,current){sel.innerHTML='';values.forEach(function(v){var val=Array.isArray(v)?v[0]:v;var lab=Array.isArray(v)?v[1]:v;var o=document.createElement('option');o.value=val;o.textContent=lab;if(val===current)o.selected=true;sel.appendChild(o);});}` +
       `function editorKeyOf(el){var key=null;function walk(n){if(!n||key)return;if(n.id){var id=String(n.id);if(id.indexOf('cfg-')===0)key=id.slice(4,id.lastIndexOf('-'));else if(id.indexOf('e-schedule-')===0)key=id.slice(11);else if(id.indexOf('e-notes-')===0)key=id.slice(8);else if(id.indexOf('e-name-')===0)key=id.slice(7);else if(id.indexOf('e-desc-')===0)key=id.slice(7);}if(key)return;var ch=n.children||[];for(var i=0;i<ch.length;i++)walk(ch[i]);}walk(el);return key;}` +
-      `function snapshotForm(){var snap={v:{},open:null};function grab(n){if(!n)return;if((n.tagName==='INPUT'||n.tagName==='SELECT'||n.tagName==='TEXTAREA')&&n.id&&n.type!=='file')snap.v[n.id]={val:n.value,chk:n.checked};var ch=n.children||[];for(var i=0;i<ch.length;i++)grab(ch[i]);}var list=$('auto-list');if(list){for(var r=0;r<list.children.length;r++){var row=list.children[r];for(var j=1;j<row.children.length;j++){var ed=row.children[j];if(!ed)continue;if(ed.className==='editor'&&!ed.hidden&&!snap.open){var key=editorKeyOf(ed);if(key)snap.open=key;}grab(ed);}}}['f-email','f-provider','f-category','f-lang','c-name','c-desc','c-schedule'].forEach(function(id){var el=$(id);if(el)snap.v[id]={val:el.value,chk:el.checked};});return snap;}` +
-      `function restoreForm(snap){if(!snap)return;Object.keys(snap.v).forEach(function(id){var el=$(id);if(!el)return;if(el.type==='checkbox')el.checked=!!snap.v[id].chk;else el.value=snap.v[id].val;});if(snap.open){var list=$('auto-list');if(list){for(var r=0;r<list.children.length;r++){var row=list.children[r];for(var j=1;j<row.children.length;j++){var ed=row.children[j];if(ed&&ed.className==='editor'&&editorKeyOf(ed)===snap.open)ed.hidden=false;}}}}}` +
+      `function snapshotForm(){var snap={v:{},opens:[]};function grab(n){if(!n)return;if((n.tagName==='INPUT'||n.tagName==='SELECT'||n.tagName==='TEXTAREA')&&n.id&&n.type!=='file')snap.v[n.id]={val:n.value,chk:n.checked};var ch=n.children||[];for(var i=0;i<ch.length;i++)grab(ch[i]);}var list=$('auto-list');if(list){for(var r=0;r<list.children.length;r++){var row=list.children[r];for(var j=1;j<row.children.length;j++){var ed=row.children[j];if(!ed)continue;if(ed.className==='editor'&&!ed.hidden){var key=editorKeyOf(ed);if(key&&snap.opens.indexOf(key)<0)snap.opens.push(key);}grab(ed);}}}['f-email','f-provider','f-category','f-lang','c-name','c-desc','c-schedule'].forEach(function(id){var el=$(id);if(el)snap.v[id]={val:el.value,chk:el.checked};});return snap;}` +
+      `function restoreForm(snap){if(!snap)return;Object.keys(snap.v).forEach(function(id){var el=$(id);if(!el)return;if(el.type==='checkbox')el.checked=!!snap.v[id].chk;else el.value=snap.v[id].val;});var opens=snap.opens||(snap.open?[snap.open]:[]);if(opens.length){var list=$('auto-list');if(list){for(var r=0;r<list.children.length;r++){var row=list.children[r];for(var j=1;j<row.children.length;j++){var ed=row.children[j];if(ed&&ed.className==='editor'&&opens.indexOf(editorKeyOf(ed))>=0)ed.hidden=false;}}}}}` +
       `function render(s,preserve){var snap=preserve?snapshotForm():null;state=s;var su=s.setup;$('f-email').value=su.notifyEmail||'';$('f-provider').value=su.aiProvider||'templates';$('f-category').value=su.category||'';fillSelect($('f-lang'),LANGS,su.contentLanguage||'en');$('setup-hint').textContent=su.complete?'Your setup is saved. You can change it any time.':'Finish these four settings so your automations know where to send results and how to write.';var list=$('auto-list');list.innerHTML='';s.automations.forEach(function(a){list.appendChild(autoRow(a));});if(snap)restoreForm(snap);}` +
       `function autoRow(a){var row=document.createElement('div');row.className='row';var head=document.createElement('div');head.className='row-head';var main=document.createElement('div');var title=document.createElement('div');title.className='row-title';title.textContent=a.name;var pill=document.createElement('span');pill.className='pill'+(a.enabled?' on':'');pill.textContent=a.enabled?'On':'Off';title.appendChild(pill);main.appendChild(title);var desc=document.createElement('div');desc.className='muted';desc.textContent=a.desc||'';main.appendChild(desc);var meta=document.createElement('div');meta.className='muted small';meta.textContent=a.kind==='event'?'Runs automatically when the event happens':'Runs: '+a.schedule;if(a.notes)meta.textContent+=' · '+a.notes;main.appendChild(meta);if(a.configMissing&&a.configMissing.length){var warn=document.createElement('div');warn.className='small warn';warn.textContent='Needs setup first: a discount percent. Open Edit to set it — this automation cannot be turned on until then.';main.appendChild(warn);}head.appendChild(main);var actions=document.createElement('div');actions.className='actions';var tog=document.createElement('button');tog.type='button';tog.textContent=a.enabled?'Turn off':'Turn on';tog.addEventListener('click',function(){act({action:'toggle',id:a.id,enabled:!a.enabled});});actions.appendChild(tog);var ed=document.createElement('button');ed.type='button';ed.textContent='Edit';actions.appendChild(ed);head.appendChild(actions);row.appendChild(head);var editor=document.createElement('div');editor.className='editor';editor.hidden=true;ed.addEventListener('click',function(){editor.hidden=!editor.hidden;});buildEditor(editor,a);row.appendChild(editor);if(a.builtin&&a.id==='B'){row.appendChild(buildBPanel(a));}return row;}` +
       `function buildBPanel(a){var panel=document.createElement('div');panel.className='editor';var h=document.createElement('div');h.className='row-title';h.textContent='Create a listing from photos';panel.appendChild(h);var hint=document.createElement('div');hint.className='muted small';hint.textContent='Fill in the product facts, attach 1-12 photos, and HandsOff creates the product in your store with title, description, tags and price.';panel.appendChild(hint);function field(label,id,type,ph){var lb=document.createElement('label');lb.textContent=label;panel.appendChild(lb);var inp=document.createElement('input');inp.type=type;inp.id=id;if(ph)inp.placeholder=ph;panel.appendChild(inp);return inp;}var tIn=field('Product title','b-title','text','e.g. Ceramic Mug');var pIn=field('Price (USD)','b-price','number','e.g. 19.99');var tagIn=field('Tags (comma separated)','b-tags','text','e.g. mug, ceramic, gift');var sIn=field('Selling scenario','b-scenario','text','e.g. Everyday home use');var dIn=field('Description (optional)','b-desc','text','');var mIn=field('Material (optional)','b-material','text','');var lb2=document.createElement('label');lb2.textContent='Photos';panel.appendChild(lb2);var fIn=document.createElement('input');fIn.type='file';fIn.id='b-files';fIn.accept='image/*';fIn.multiple=true;panel.appendChild(fIn);var btn=document.createElement('button');btn.type='button';btn.className='primary';btn.textContent='Create listing';btn.style.marginTop='12px';panel.appendChild(btn);var out=document.createElement('div');out.className='small';out.style.marginTop='8px';panel.appendChild(out);btn.addEventListener('click',async function(){var files=fIn.files;var title=tIn.value.trim();var tags=tagIn.value.split(',').map(function(x){return x.trim();}).filter(function(x){return x;});var scenario=sIn.value.trim();if(!a.enabled){out.textContent='Turn B on first, then create the listing.';return;}if(!title||!scenario||!tags.length){out.textContent='Title, tags and scenario are required.';return;}if(!files||!files.length){out.textContent='Add at least one photo.';return;}btn.disabled=true;out.textContent='Creating the listing - this can take up to a minute...';try{var images=[];for(var i=0;i<files.length;i++){var f=files[i];var dataUrl=await new Promise(function(res,rej){var r=new FileReader();r.onload=function(){res(r.result);};r.onerror=rej;r.readAsDataURL(f);});var b64=String(dataUrl).split(',')[1]||'';images.push({filename:f.name,contentType:f.type||'image/jpeg',data:b64});}var body={title:title,price:pIn.value?Number(pIn.value):null,tags:tags,scenario:scenario,description:dIn.value.trim()||null,material:mIn.value.trim()||null,images:images};var res=await fetchSession('/api/app/listing-ingest',function(tk){return {method:'POST',headers:{Authorization:'Bearer '+tk,'Content-Type':'application/json'},body:JSON.stringify(body)};},90000,false);var j=null;try{j=await res.json();}catch(_){}if(res.status===401){out.textContent='Your session expired — reconnecting…';var okB=await restoreSession();out.textContent=okB?'Reconnected — please create the listing again.':'Could not reconnect. Reopen HandsOff from your Apps menu.';}else if(j&&j.status==='success'){out.textContent='Done - the product was created in your store. Title: '+(j.title||title)+' - Price: '+(j.price!=null?j.price:'')+' - Images: '+(j.image_count!=null?j.image_count:images.length);}else if(j){out.textContent='Not created ('+(j.failure_stage||'error')+'): '+(j.failure_reason||'unknown error');}else{out.textContent='The server returned no result (HTTP '+res.status+'). Check your notification email for a failure alert.';}}catch(e){out.textContent='Failed: '+(e&&e.message?e.message:String(e));}btn.disabled=false;});return panel;}` +
@@ -723,13 +723,14 @@ function embeddedAppPage({ shop, clientId }) {
       `var p=document.createElement('p');var save=document.createElement('button');save.type='button';save.className='primary';save.textContent='Save changes';save.addEventListener('click',async function(){if(a.builtin&&CONFIG_GROUPS[a.id]){var sb={};CONFIG_GROUPS[a.id].fields.forEach(function(f){var el=$('cfg-'+a.id+'-'+f.k);if(!el)return;sb[f.k]=f.t==='checkbox'?el.checked:el.value;});try{var sc=await api('/api/app/setup',{method:'POST',body:sb},false);state=sc;}catch(e){if(isSessionErr(e)){showAutoMsg('Your session expired — reconnecting…');var okE=await restoreSession();if(okE){showAutoMsg('Reconnected. Your last change was not saved — please try again.');}else{show('view-error');}return;}showAutoMsg(e&&e.data&&e.data.reason?e.data.reason:'Could not save these settings. Check the values and try again.');return;}}var body={action:'update',id:a.id};var se=$('e-schedule-'+a.id);if(se)body.schedule=se.value;var ne=$('e-notes-'+a.id);if(ne)body.notes=ne.value;if(!a.builtin){var nm=$('e-name-'+a.id);if(nm)body.name=nm.value;var ds=$('e-desc-'+a.id);if(ds)body.desc=ds.value;}act(body);});p.appendChild(save);` +
       `if(!a.builtin){var del=document.createElement('button');del.type='button';del.textContent='Delete';del.addEventListener('click',function(){if(window.confirm('Delete this automation?'))act({action:'delete',id:a.id});});p.appendChild(del);}` +
       `editor.appendChild(p);}` +
-      `async function act(body){try{var s=await api('/api/app/automations',{method:'POST',body:body},false);showAutoMsg('');render(s);}catch(e){if(isSessionErr(e)){showAutoMsg('Your session expired — reconnecting…');var okA=await restoreSession();if(okA){showAutoMsg('Reconnected. Your last change was not saved — please try again.');}else{show('view-error');}return;}if(e&&e.data&&e.data.reason)showAutoMsg(e.data.reason);else showAutoMsg('That change could not be saved. Trying to refresh…');try{var s2=await api('/api/app/state',{},false);render(s2);}catch(e2){var okR=isSessionErr(e2)?await restoreSession():false;if(!okR)show('view-error');}}}` +
+      `async function act(body){try{var s=await api('/api/app/automations',{method:'POST',body:body},false);showAutoMsg('');render(s,true);}catch(e){if(isSessionErr(e)){showAutoMsg('Your session expired — reconnecting…');var okA=await restoreSession();if(okA){showAutoMsg('Reconnected. Your last change was not saved — please try again.');}else{show('view-error');}return;}if(e&&e.data&&e.data.reason)showAutoMsg(e.data.reason);else showAutoMsg('That change could not be saved. Trying to refresh…');try{var s2=await api('/api/app/state',{},false);render(s2,true);}catch(e2){var okR=isSessionErr(e2)?await restoreSession():false;if(!okR)show('view-error');}}}` +
       `async function boot(){show('view-loading');var delays=[0,1500,3000,5000];for(var i=0;i<delays.length;i++){if(delays[i])await sleep(delays[i]);try{await api('/auth/session-check',{exchange:i===0},true);var s=await api('/api/app/state',{},true);render(s);show('view-app');bgFails=0;return;}catch(e){}}show('view-error');}` +
       `$('retry').addEventListener('click',function(){boot();});` +
-      `$('setup-form').addEventListener('submit',async function(ev){ev.preventDefault();try{var s=await api('/api/app/setup',{method:'POST',body:{notifyEmail:$('f-email').value,aiProvider:$('f-provider').value,category:$('f-category').value,contentLanguage:$('f-lang').value}},false);render(s);$('setup-saved').textContent='Saved.';}catch(e){if(isSessionErr(e)){$('setup-saved').textContent='Your session expired — reconnecting…';var okS=await restoreSession();$('setup-saved').textContent=okS?'Reconnected — please save again.':'Could not reconnect. Reopen HandsOff from your Apps menu.';}else{$('setup-saved').textContent='Could not save. Check the email address and try again.';}}});` +
+      `$('setup-form').addEventListener('submit',async function(ev){ev.preventDefault();try{var s=await api('/api/app/setup',{method:'POST',body:{notifyEmail:$('f-email').value,aiProvider:$('f-provider').value,category:$('f-category').value,contentLanguage:$('f-lang').value}},false);render(s,true);$('setup-saved').textContent='Saved.';}catch(e){if(isSessionErr(e)){$('setup-saved').textContent='Your session expired — reconnecting…';var okS=await restoreSession();$('setup-saved').textContent=okS?'Reconnected — please save again.':'Could not reconnect. Reopen HandsOff from your Apps menu.';}else{$('setup-saved').textContent='Could not save. Check the email address and try again.';}}});` +
       `fillSelect($('c-schedule'),CUSTOM_SCHEDULES,'Daily');` +
-      `$('create-form').addEventListener('submit',async function(ev){ev.preventDefault();try{var s=await api('/api/app/automations',{method:'POST',body:{action:'create',name:$('c-name').value,desc:$('c-desc').value,schedule:$('c-schedule').value}},false);render(s);$('c-name').value='';$('c-desc').value='';$('create-saved').textContent='Added.';}catch(e){if(isSessionErr(e)){$('create-saved').textContent='Your session expired — reconnecting…';var okC=await restoreSession();$('create-saved').textContent=okC?'Reconnected — please add it again.':'Could not reconnect. Reopen HandsOff from your Apps menu.';}else{$('create-saved').textContent='Could not add it. Give it a name and try again.';}}});` +
-      `setInterval(async function(){if(!state||restoring)return;try{await api('/auth/session-check',{},false);bgFails=0;$('conn-label').textContent='Session active';}catch(e){bgFails++;var okK=await restoreSession();if(!okK&&bgFails>=3)location.reload();}},30000);` +
+      `$('create-form').addEventListener('submit',async function(ev){ev.preventDefault();try{var s=await api('/api/app/automations',{method:'POST',body:{action:'create',name:$('c-name').value,desc:$('c-desc').value,schedule:$('c-schedule').value}},false);render(s,true);$('c-name').value='';$('c-desc').value='';$('create-saved').textContent='Added.';}catch(e){if(isSessionErr(e)){$('create-saved').textContent='Your session expired — reconnecting…';var okC=await restoreSession();$('create-saved').textContent=okC?'Reconnected — please add it again.':'Could not reconnect. Reopen HandsOff from your Apps menu.';}else{$('create-saved').textContent='Could not add it. Give it a name and try again.';}}});` +
+      `function hasUnsavedInput(){try{var dirty=false;function walk(n,inEd){if(!n||dirty)return;var ed=inEd||(n.className==='editor'&&!n.hidden);if(n.tagName==='INPUT'||n.tagName==='TEXTAREA'||n.tagName==='SELECT'){if(n.type==='file'){if(n.files&&n.files.length)dirty=true;}else if(ed&&n.id&&(n.id.indexOf('cfg-')===0||n.id.indexOf('e-')===0))dirty=true;else if(n.id&&n.id.indexOf('b-')===0&&n.value)dirty=true;}var ch=n.children||[];for(var i=0;i<ch.length;i++)walk(ch[i],ed);}var list=$('auto-list');if(list)walk(list,false);if(dirty)return true;var su=(state&&state.setup)||{};var pairs=[['f-email',su.notifyEmail||''],['f-provider',su.aiProvider||'templates'],['f-category',su.category||''],['f-lang',su.contentLanguage||'en']];for(var i=0;i<pairs.length;i++){var el=$(pairs[i][0]);if(!el)continue;var v=el.value;var oc=el.children||[];for(var oi=0;oi<oc.length;oi++){if(oc[oi].tagName==='OPTION'&&oc[oi].selected)v=oc[oi].value;}if(String(v||'')!==String(pairs[i][1]))return true;}if($('c-name')&&$('c-name').value)return true;if($('c-desc')&&$('c-desc').value)return true;return false;}catch(e){return true;}}` +
+      `setInterval(async function(){if(!state||restoring)return;try{await api('/auth/session-check',{},false);bgFails=0;$('conn-label').textContent='Session active';}catch(e){bgFails++;var okK=await restoreSession();if(!okK&&bgFails>=3&&!hasUnsavedInput())location.reload();}},30000);` +
       `boot();` +
       `})();</script>` +
       `</body></html>`,
@@ -1547,7 +1548,9 @@ async function getGmailAccessToken(env, forceRefresh = false) {
     lastStatus = res.status;
     lastError = data && data.error ? String(data.error).slice(0, 80) : '';
   }
-  throw new Error(`Gmail token exchange failed: status ${lastStatus}${lastError ? ` error=${lastError}` : ''}`);
+  const err = new Error(`Gmail token exchange failed: status ${lastStatus}${lastError ? ` error=${lastError}` : ''}`);
+  err.status = lastStatus;
+  throw err;
 }
 
 // One Gmail API call with a bearer token; a 401 forces one token
@@ -1568,7 +1571,9 @@ async function gmailApi(env, path, init = {}) {
   const data = await res.json().catch(() => null);
   if (!res.ok) {
     const detail = data && data.error && data.error.message ? ` ${String(data.error.message).slice(0, 120)}` : '';
-    throw new Error(`Gmail API ${path.split('?')[0]} failed: status ${res.status}${detail}`);
+    const err = new Error(`Gmail API ${path.split('?')[0]} failed: status ${res.status}${detail}`);
+    err.status = res.status; // structured status for sendMail's transient/permanent classification (2026-12-27)
+    throw err;
   }
   return data;
 }
@@ -1626,41 +1631,104 @@ export async function sendMail(env, { to, subject, text }) {
       return { ok: true, transport: 'gmail-api' };
     } catch (e) {
       console.log(`mail gmail-api failed err=${String(e?.message ?? e).slice(0, 200)}`);
-      return { ok: false, transport: 'gmail-api', reason: String(e?.message ?? e).slice(0, 200) };
+      // Structured status for the callers' transient/permanent
+      // classification (2026-12-27): the HTTP status when Google
+      // answered, 0 when the failure happened before any response
+      // (network error — transient by nature), null for the
+      // not-configured class (a config error, not a send error).
+      const status = typeof e?.status === 'number' ? e.status
+        : /not configured/i.test(String(e?.message ?? e)) ? null : 0;
+      return { ok: false, transport: 'gmail-api', reason: String(e?.message ?? e).slice(0, 200), status };
     }
   }
   const from = env.MAIL_FROM || 'HandsOff <onboarding@resend.dev>';
   if (env.RESEND_API_KEY) {
-    const res = await fetch('https://api.resend.com/emails', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${env.RESEND_API_KEY}` },
-      body: JSON.stringify({ from, to: [to], subject, text }),
-    });
+    let res;
+    try {
+      res = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${env.RESEND_API_KEY}` },
+        body: JSON.stringify({ from, to: [to], subject, text }),
+      });
+    } catch (e) {
+      console.log(`mail resend network error err=${String(e?.message ?? e).slice(0, 200)}`);
+      return { ok: false, transport: 'resend', reason: `network error: ${String(e?.message ?? e).slice(0, 120)}`, status: 0 };
+    }
     if (!res.ok) {
       console.log(`mail resend failed status=${res.status} body=${(await res.text().catch(() => '')).slice(0, 200)}`);
-      return { ok: false, transport: 'resend', reason: `provider status ${res.status}` };
+      return { ok: false, transport: 'resend', reason: `provider status ${res.status}`, status: res.status };
     }
     return { ok: true, transport: 'resend' };
   }
   if (env.SENDGRID_API_KEY) {
-    const res = await fetch('https://api.sendgrid.com/v3/mail/send', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${env.SENDGRID_API_KEY}` },
-      body: JSON.stringify({
-        personalizations: [{ to: [{ email: to }] }],
-        from: { email: from.replace(/^.*<([^>]+)>.*$/, '$1'), name: 'HandsOff' },
-        subject,
-        content: [{ type: 'text/plain', value: text }],
-      }),
-    });
+    let res;
+    try {
+      res = await fetch('https://api.sendgrid.com/v3/mail/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${env.SENDGRID_API_KEY}` },
+        body: JSON.stringify({
+          personalizations: [{ to: [{ email: to }] }],
+          from: { email: from.replace(/^.*<([^>]+)>.*$/, '$1'), name: 'HandsOff' },
+          subject,
+          content: [{ type: 'text/plain', value: text }],
+        }),
+      });
+    } catch (e) {
+      console.log(`mail sendgrid network error err=${String(e?.message ?? e).slice(0, 200)}`);
+      return { ok: false, transport: 'sendgrid', reason: `network error: ${String(e?.message ?? e).slice(0, 120)}`, status: 0 };
+    }
     if (!(res.status === 202 || res.ok)) {
       console.log(`mail sendgrid failed status=${res.status} body=${(await res.text().catch(() => '')).slice(0, 200)}`);
-      return { ok: false, transport: 'sendgrid', reason: `provider status ${res.status}` };
+      return { ok: false, transport: 'sendgrid', reason: `provider status ${res.status}`, status: res.status };
     }
     return { ok: true, transport: 'sendgrid' };
   }
   console.log(`mail (log-only transport) to=${to} subject=${JSON.stringify(subject)}\n${text}`);
   return { ok: false, transport: 'log', reason: 'no mail provider configured' };
+}
+
+// ---------------------------------------------------------------------
+// Send-failure classification (2026-12-27, RUN11 root-cause fix).
+//
+// Before this, every leg treated ANY sendMail failure the same: the
+// leg returned normally, the tick kept its run mark, E dropped its
+// job, the C/D poller marked the message processed — so a transient
+// Gmail 429 (a ~13-minute rate-limit window) permanently destroyed
+// mail that a retry minutes later would have delivered. The rule now:
+//   transient (HTTP 429, 5xx, network error before any response, or
+//     a 403 whose reason names rate/quota limits — Gmail also reports
+//     rate limits as 403): the caller must NOT record the send, NOT
+//     keep its schedule mark, NOT drop its job; the next tick (or a
+//     Shopify webhook redelivery) retries, and the sentlog guards
+//     keep the retry from duplicating what already went out.
+//   permanent (other 4xx — bad address, invalid argument — and the
+//     no-status config class: no recipient / no provider configured):
+//     the pre-2026-12-27 behaviour stands (alert + record + move on).
+// ---------------------------------------------------------------------
+export function mailFailureKind(res) {
+  if (!res || res.ok) return 'none';
+  const status = typeof res.status === 'number' ? res.status : null;
+  if (status === null) return 'permanent';
+  if (status === 0 || status === 429 || status >= 500) return 'transient';
+  if (status === 403 && /rate|quota|limit/i.test(String(res.reason || ''))) return 'transient';
+  return 'permanent';
+}
+
+export function isTransientMailFailure(res) {
+  return mailFailureKind(res) === 'transient';
+}
+
+// For tick legs: converting a transient send failure into a throw is
+// what makes the tick runner roll the leg's run mark back (its
+// established claim-before-run semantics), so the leg stays due and
+// the next tick retries it. Sentlog guards, checked before every
+// send, keep the retry from duplicating completed recipients.
+function throwIfTransientMailFailure(res, label) {
+  if (isTransientMailFailure(res)) {
+    const e = new Error(`transient mail failure (${label}): ${res.reason || res.transport || 'unknown'}`);
+    e.transientMailFailure = true;
+    throw e;
+  }
 }
 
 // ---------------------------------------------------------------------
@@ -2261,7 +2329,17 @@ async function executeAutoProductDescription(env, shop, product) {
         `Product: ${product.title ?? ''} (ID ${product.id ?? ''}).\n` +
         'Nothing was written to Shopify.',
     });
-    return { executed: false, reason: 'shopify-update-failed', detail: errMsg };
+    // 429 / 5xx from Shopify is transient: flag it so the webhook
+    // answers 503 and Shopify redelivers (the description is still
+    // empty, so the redelivery re-runs the whole leg; a written
+    // description would make it skip as not-empty). "No token" is
+    // transient only when the shop HAS an install record (its token
+    // machinery failed); with no install record there is nothing to
+    // redeliver to, and the old 200 behaviour stands.
+    const transient = putRes
+      ? (putRes.status === 429 || putRes.status >= 500)
+      : await hasInstallRecord(env.OAUTH_STORE, shop);
+    return { executed: false, reason: 'shopify-update-failed', detail: errMsg, transient: transient || undefined };
   }
   let readBack = null;
   const getRes = await shopifyAdminFetch(env, shop, `/admin/api/${ADMIN_API_VERSION}/products/${productId}.json`, { method: 'GET' });
@@ -2350,11 +2428,18 @@ async function executeNewOrderAlert(env, shop, order) {
       method: 'POST',
       body: JSON.stringify({ query: ORDERS_BY_EMAIL_QUERY, variables: { q: 'email:' + email } }),
     });
-    if (res && res.ok) {
+    if (!res || res.status === 429 || res.status >= 500) {
+      // Computing LTV/risk on a silently emptied history mislabels
+      // the customer in the alert. A transient lookup failure is a
+      // retryable event, not an empty history: signal it so the
+      // webhook answers 503 and Shopify redelivers.
+      return { executed: false, reason: 'history-lookup-failed', transient: true };
+    }
+    if (res.ok) {
       const got = await res.json().catch(() => null);
       if (got) history = got;
     } else {
-      console.log(`order alert history lookup failed shop=${shop} status=${res ? res.status : 'no-token'}`);
+      console.log(`order alert history lookup failed shop=${shop} status=${res.status}`);
     }
   }
   const a = computeOrderAlert(order, history);
@@ -2364,7 +2449,7 @@ async function executeNewOrderAlert(env, shop, order) {
     ? `REVIEW — new order ${a.order_number} — $${a.order_total} ${a.currency}\nCustomer: ${a.customer_email} (LTV $${a.customer_ltv}, order #${a.order_count})\nItems: ${a.items}\nRisk flag: REVIEW — ${a.risk_reason} This is an alert only; the order is NOT held or cancelled.`
     : `New order ${a.order_number} — $${a.order_total} ${a.currency}\nCustomer: ${a.customer_email} (LTV $${a.customer_ltv}, order #${a.order_count})\nItems: ${a.items}\nRisk: ok — no review flag.`;
   const sent = await sendMail(env, { to, subject, text });
-  return { executed: sent.ok, reason: sent.ok ? undefined : sent.reason, transport: sent.transport, risk: a.risk_flag };
+  return { executed: sent.ok, reason: sent.ok ? undefined : sent.reason, transport: sent.transport, risk: a.risk_flag, transient: (!sent.ok && isTransientMailFailure(sent)) || undefined };
 }
 
 // Execution webhook entry: products/create -> A, orders/create -> J.
@@ -2414,6 +2499,16 @@ async function handleExecutionWebhook(request, env, topic) {
     const out = { ok: true, ...aResult };
     if (iOn) out.also = { I: await runOne('I') };
     console.log(`exec webhook topic=${topic} shop=${shop} A=${JSON.stringify(aResult).slice(0, 120)} I=${iOn ? JSON.stringify(out.also?.I ?? null).slice(0, 120) : 'off'}`);
+    // Transient failure (2026-12-27): every outcome used to be
+    // answered 200, so Shopify never redelivered and a transient
+    // failure inside a webhook leg was a permanent loss. When a leg
+    // flags its failure transient, answer 503: Shopify redelivers,
+    // and each leg's own guards (A skips a non-empty description, I
+    // has its dedup key, both only record on executed) keep the
+    // redelivery from duplicating the side effect.
+    if (aResult.transient || (out.also && out.also.I && out.also.I.transient)) {
+      return json({ ...out, ok: false, retryable: true }, 503);
+    }
     return json(out);
   }
 
@@ -2448,8 +2543,11 @@ async function handleExecutionWebhook(request, env, topic) {
       console.log(`exec webhook topic=${topic} shop=${shop} E queued checkout=${enq.checkoutId} rawId=${payload.id ? 'present' : 'empty'}`);
       return json({ ok: true, executed: true, queued: true });
     } catch (e) {
+      // Enrolment is a pure KV write — a throw here is a storage
+      // failure, transient by nature. Answer 503 so Shopify
+      // redelivers instead of the checkout being lost for good.
       console.log(`exec webhook topic=${topic} shop=${shop} error=${String(e?.message ?? e).slice(0, 200)}`);
-      return json({ ok: true, executed: false, reason: 'execution-error' });
+      return json({ ok: false, executed: false, reason: 'execution-error', retryable: true }, 503);
     }
   }
 
@@ -2469,6 +2567,7 @@ async function handleExecutionWebhook(request, env, topic) {
       await env.OAUTH_STORE.put(dedupKey, '1', { expirationTtl: 3600 });
     }
     console.log(`exec webhook topic=${topic} shop=${shop} result=${JSON.stringify(result).slice(0, 200)}`);
+    if (result.transient) return json({ ok: false, retryable: true, ...result }, 503);
     return json({ ok: true, ...result });
   } catch (e) {
     console.log(`exec webhook topic=${topic} shop=${shop} error=${String(e?.message ?? e).slice(0, 200)}`);
@@ -2607,6 +2706,20 @@ async function shopifyRest(env, shop, path, init = {}) {
   const res = await shopifyAdminFetch(env, shop, path, init);
   if (!res) return { status: 0, json: null };
   return { status: res.status, json: await res.json().catch(() => null) };
+}
+
+// Is a GraphQL response a TRANSIENT transport failure (worth a
+// retry next tick) rather than data? True when there is no usable
+// response at all (no token / network / unparseable — shopifyGraphQL
+// collapses those to null) or when Shopify reports throttling.
+// A response carrying data (even partial data with errors) is NOT
+// classified transient here — the leg's own shape checks decide.
+function graphqlTransientFailure(resp) {
+  if (!resp) return true;
+  const errs = Array.isArray(resp.errors) ? resp.errors : [];
+  if (errs.some((x) => x && x.extensions && x.extensions.code === 'THROTTLED')) return true;
+  if (!resp.data && errs.length > 0 && errs.some((x) => /throttl|rate limit|temporar|unavailable|timed? ?out/i.test(String((x && x.message) || '')))) return true;
+  return false;
 }
 
 // ---------------------------------------------------------------------
@@ -2989,6 +3102,12 @@ async function executeInventoryAlert(env, shop, state, now = Date.now(), scope =
   // report it as "no low stock".
   if (!inv || inv.errors || !inv.data) {
     console.log(`exec G shop=${shop} inventory-lookup-failed errors=${JSON.stringify(inv && inv.errors ? inv.errors : null).slice(0, 300)}`);
+    // A transient lookup failure (throttling / no response) must not
+    // consume the leg's period: throw so the tick rolls the run mark
+    // back and retries. A permanent GraphQL error (e.g. the
+    // PARSE_ERROR of FIX-G) keeps the old return — retrying a broken
+    // query every tick would only spam the log.
+    if (graphqlTransientFailure(inv)) throw new Error('transient inventory lookup failure (G)');
     return { executed: false, reason: 'inventory-lookup-failed' };
   }
   const computed = computeLowStock(inv, threshold);
@@ -3005,7 +3124,11 @@ async function executeInventoryAlert(env, shop, state, now = Date.now(), scope =
   const gSchedule = scheduleOf(state, 'G');
   const gPeriod = `${scope}` + (gSchedule === 'Every 12 hours' ? `12h:${Math.floor(now / (12 * 60 * 60 * 1000))}` : gSchedule === 'Daily' ? `day:${utcDayKey(now)}` : `week:${isoWeekKey(now)}`);
   const gLogRes = await readSentLogSafe(env, shop, 'G');
-  const gSent = (kind) => gLogRes.ok && gLogRes.rows.some((r) => r && r.kind === kind && r.period === gPeriod);
+  // The sentlog is this leg's dedup record: if it cannot be read,
+  // sending blind could duplicate the whole period. Fail the leg
+  // (mark rolls back) instead of guessing.
+  if (!gLogRes.ok) throw new Error('transient sentlog read failure (G)');
+  const gSent = (kind) => gLogRes.rows.some((r) => r && r.kind === kind && r.period === gPeriod);
   // Alert Low Stock (owner) fires before the supplier chain, as wired.
   if (!gSent('owner')) {
     const ownerRes = await alertOwner(
@@ -3016,6 +3139,7 @@ async function executeInventoryAlert(env, shop, state, now = Date.now(), scope =
         computed.low_stock.map((s) => '- ' + s.product_title + ' | SKU ' + s.sku + ' | ' + s.stock_on_hand + ' on hand').join('\n') +
         `\nBelow the low-stock line of ${computed.low_stock_threshold} units. Reorder before these run out.`,
     );
+    if (ownerRes && !ownerRes.ok) throwIfTransientMailFailure(ownerRes, 'G owner alert');
     if (ownerRes && ownerRes.ok) await appendSentLog(env, shop, 'G', { kind: 'owner', period: gPeriod, timestamp: new Date(now).toISOString() });
   }
   const facts = {
@@ -3048,6 +3172,11 @@ async function executeInventoryAlert(env, shop, state, now = Date.now(), scope =
   }
   const sent = await sendMail(env, { to: facts.supplier_email, subject: draft.email_subject, text: draft.email_body });
   if (!sent.ok) {
+    // Transient: no alert, no period consumed — the throw rolls the
+    // run mark back and the next tick retries (the owner alert above
+    // is sentlog-guarded, so it is not repeated). Permanent: the
+    // original alert + return stands.
+    throwIfTransientMailFailure(sent, 'G supplier email');
     await alertOwner(env, state, 'Workflow G — Gmail Send Supplier Email failed.', 'Workflow G — Gmail Send Supplier Email failed.\nThe supplier draft was ready but the send returned no message ID.\nCheck the Gmail credential and the supplier address in the Supplier Email node, then re-run.');
     return { executed: false, reason: sent.reason || 'send-failed', lowStock: computed.low_stock_count };
   }
@@ -3191,7 +3320,15 @@ async function executeWeeklyReport(env, shop, state, now) {
   const iso = (t) => new Date(t).toISOString();
   const lastResp = await shopifyGraphQL(env, shop, ORDERS_LAST_WEEK_QUERY, { q: 'created_at:>' + iso(now - 7 * 24 * 60 * 60 * 1000) });
   const prevResp = await shopifyGraphQL(env, shop, ORDERS_PREV_WEEK_QUERY, { q: 'created_at:>' + iso(now - 14 * 24 * 60 * 60 * 1000) + ' AND created_at:<' + iso(now - 7 * 24 * 60 * 60 * 1000) });
-  if (!lastResp || !prevResp) return { executed: false, reason: 'orders-lookup-failed' };
+  // A GraphQL error body is truthy but carries no orders: computing
+  // metrics on it would mail the owner a fabricated all-zero report
+  // and record it as sent. Treat a data-less response as the lookup
+  // failure it is — throw when transient (mark rolls back, retry
+  // next tick), return when permanent.
+  if (!lastResp?.data?.orders || !prevResp?.data?.orders) {
+    if (graphqlTransientFailure(lastResp) || graphqlTransientFailure(prevResp)) throw new Error('transient orders lookup failure (H)');
+    return { executed: false, reason: 'orders-lookup-failed' };
+  }
   const metrics = computeWeeklyMetrics(lastResp, prevResp, now);
   const userText = `Week starting: ${metrics.week_start}\nRevenue this week: ${metrics.revenue} USD (previous week: ${metrics.prev_revenue} USD)\nOrders this week: ${metrics.orders} (previous week: ${metrics.prev_orders})\nAverage order value: ${metrics.aov} USD\nChange vs last week: ${metrics.vs_last_week_pct}%\nTop products: ${metrics.top_products_text}`;
   const report = await aiOrTemplate(
@@ -3218,11 +3355,13 @@ async function executeWeeklyReport(env, shop, state, now) {
   // only the tickstate mark prevented a duplicate report on retry.
   const hWeek = isoWeekKey(now);
   const hLog = await readSentLogSafe(env, shop, 'H');
-  if (hLog.ok && hLog.rows.some((r) => r && r.week === hWeek)) {
+  if (!hLog.ok) throw new Error('transient sentlog read failure (H)');
+  if (hLog.rows.some((r) => r && r.week === hWeek)) {
     return { executed: true, weekStart: report.week_start, deduped: true };
   }
   const sent = await sendMail(env, { to: settings.report_email, subject: 'Weekly report — ' + settings.store_name + ' — week of ' + report.week_start, text });
   if (!sent.ok) {
+    throwIfTransientMailFailure(sent, 'H weekly report');
     await alertOwner(env, state, 'Workflow H — Gmail Send Report Email failed.', 'Workflow H — Gmail Send Report Email failed.\nThe weekly report was ready but the send returned no message ID.\nCheck the Gmail credential and the report address in the Report Settings node, then re-run.');
     return { executed: false, reason: sent.reason || 'send-failed' };
   }
@@ -3331,7 +3470,14 @@ function reviewEmailSubject(item) {
 async function executeReviewInvites(env, shop, state, now) {
   const q = 'fulfillment_status:fulfilled AND updated_at:>' + new Date(now - 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
   const resp = await shopifyGraphQL(env, shop, FULFILLED_ORDERS_QUERY, { q });
-  if (!resp) return { executed: false, reason: 'orders-lookup-failed' };
+  // A data-less error body used to fall through and read as "no
+  // orders due", silently skipping a day of invites whose delivery
+  // windows are exactly one day wide. Transient -> throw (retry
+  // next tick); permanent -> the old lookup-failed return.
+  if (!resp?.data?.orders) {
+    if (graphqlTransientFailure(resp)) throw new Error('transient orders lookup failure (F invites)');
+    return { executed: false, reason: 'orders-lookup-failed' };
+  }
   // Boundary adaptation: wrap the plain fulfillments array into the
   // { edges: [{ node }] } shape Build Review List reads.
   const adapted = JSON.parse(JSON.stringify(resp));
@@ -3372,6 +3518,12 @@ async function executeReviewInvites(env, shop, state, now) {
     if (res.ok) {
       sent++;
     } else {
+      // Transient failure: stop the leg here and let the tick roll
+      // the daily mark back — the invite window is one day wide, so
+      // waiting for tomorrow loses the invite. Orders already sent
+      // are skipped on the retry via the sentlog filter above; the
+      // failed order gets no row, so it is retried, not recorded.
+      throwIfTransientMailFailure(res, 'F review invite');
       failed++;
       await alertOwner(env, state, 'Workflow F — Gmail Send Review Email failed.', `Workflow F — Gmail Send Review Email failed.\nOrder: ${item.order_number} (${item.customer_email}).\nCheck the Gmail credential, then re-run the daily branch.`);
     }
@@ -3395,7 +3547,12 @@ async function executeReviewInvites(env, shop, state, now) {
 function buildReminderList(rows, now, reminderDaysSetting) {
   const REMINDER_DAYS = (() => { const n = parseInt(reminderDaysSetting, 10); return Number.isFinite(n) ? n : 4; })();
   const DAY = 24 * 60 * 60 * 1000;
-  const reminded = new Set(rows.filter((r) => r.status === 'reminder_sent' || r.status === 'reminder_failed').map((r) => String(r.order_number || '')));
+  // Only a DELIVERED reminder retires the order. A failed attempt
+  // used to retire it too ('reminder_failed' counted as reminded),
+  // so one transient send failure on the due day lost the reminder
+  // forever — the due check below pins the reminder to exactly one
+  // day, so there was never a second chance.
+  const reminded = new Set(rows.filter((r) => r.status === 'reminder_sent').map((r) => String(r.order_number || '')));
   const dueDay = new Date(now - REMINDER_DAYS * DAY).toISOString().slice(0, 10);
   const due = [];
   const seen = new Set();
@@ -3459,6 +3616,10 @@ async function executeReviewReminders(env, shop, state, now) {
       subject: 'Quick nudge — how is your ' + (item.product_titles ? item.product_titles.split(',')[0] : 'order') + '?',
       text: reviewReminderText(item, state, storeName),
     });
+    // Transient: write NO row — with the mark rolled back, the next
+    // tick today finds the order still due and retries. Permanent:
+    // the reminder_failed row below is the record, as before.
+    throwIfTransientMailFailure(res, 'F review reminder');
     await appendSentLog(env, shop, 'F', {
       timestamp: new Date(now).toISOString(),
       order_number: item.order_number,
@@ -3624,10 +3785,12 @@ async function executeReviewWeeklySummary(env, shop, state, now) {
   // and a duplicate summary. Record per ISO week, skip if present.
   const sumWeek = isoWeekKey(now);
   const sumLog = await readSentLogSafe(env, shop, 'F');
-  if (sumLog.ok && sumLog.rows.some((r) => r && r.kind === 'summary' && r.week === sumWeek)) {
+  if (!sumLog.ok) throw new Error('transient sentlog read failure (F summary)');
+  if (sumLog.rows.some((r) => r && r.kind === 'summary' && r.week === sumWeek)) {
     return { executed: true, deduped: true, replies: summary.replies_count };
   }
   const sent = await sendMail(env, { to: notifyEmailOf(state), subject: 'Weekly review summary', text });
+  if (!sent.ok) throwIfTransientMailFailure(sent, 'F weekly summary');
   if (sent.ok) await appendSentLog(env, shop, 'F', { kind: 'summary', week: sumWeek, timestamp: new Date(now).toISOString(), email_sent: 'true', status: 'sent' });
   return { executed: sent.ok, reason: sent.ok ? undefined : sent.reason, replies: summary.replies_count };
 }
@@ -3758,7 +3921,13 @@ async function executeCustomerRetention(env, shop, state, now) {
   const iso = (t) => new Date(t).toISOString();
   const q = 'fulfillment_status:fulfilled AND updated_at:>' + iso(now - 21 * 24 * 60 * 60 * 1000) + ' AND updated_at:<' + iso(now - 20 * 24 * 60 * 60 * 1000);
   const resp = await shopifyGraphQL(env, shop, RETENTION_ORDERS_QUERY, { q });
-  if (!resp) return { executed: false, reason: 'orders-lookup-failed' };
+  // Data-less error body: same class as the F-invites guard — it
+  // used to read as "nobody to win back" and consume the day, while
+  // the retention window below is exactly one day wide.
+  if (!resp?.data?.orders) {
+    if (graphqlTransientFailure(resp)) throw new Error('transient orders lookup failure (L)');
+    return { executed: false, reason: 'orders-lookup-failed' };
+  }
   // Adversarial sweep (2026-12-26): cancelled / fully refunded
   // orders are not win-back targets — drop them before the list
   // is built, same rule as the review-invite leg.
@@ -3773,7 +3942,27 @@ async function executeCustomerRetention(env, shop, state, now) {
   // retry after a mid-loop throw re-mailed every customer already
   // sent. Skip orders already recorded sent in L's sentlog.
   const lLog = await readSentLogSafe(env, shop, 'L');
-  const lSent = new Set(lLog.ok ? lLog.rows.filter((r) => r && r.status === 'sent').map((r) => String(r.order_number || '')) : []);
+  if (!lLog.ok) throw new Error('transient sentlog read failure (L)');
+  const lSent = new Set(lLog.rows.filter((r) => r && r.status === 'sent').map((r) => String(r.order_number || '')));
+  // VIP tag retries: a transient Shopify failure on the tag PUT used
+  // to be silently dropped (the mail was already logged sent, so the
+  // order was never revisited). Failed tags are recorded as
+  // vip-tag-pending rows and retried here, before the mail loop —
+  // the PUT itself is idempotent, and a success records
+  // vip-tag-done so the retry stops.
+  const vipDone = new Set(lLog.rows.filter((r) => r && r.kind === 'vip-tag-done').map((r) => String(r.order_number || '')));
+  for (const r of lLog.rows) {
+    if (!r || r.kind !== 'vip-tag-pending' || vipDone.has(String(r.order_number || '')) || !r.customer_id_numeric) continue;
+    const tags = ((r.existing_tags) ? r.existing_tags + ', ' : '') + 'VIP-member';
+    const put = await shopifyRest(env, shop, `/admin/api/${ADMIN_API_VERSION}/customers/${r.customer_id_numeric}.json`, {
+      method: 'PUT',
+      body: JSON.stringify({ customer: { id: r.customer_id_numeric, tags } }),
+    }).catch(() => null);
+    if (put && put.json && put.json.customer) {
+      await appendSentLog(env, shop, 'L', { kind: 'vip-tag-done', order_number: r.order_number, timestamp: new Date(now).toISOString() });
+      vipDone.add(String(r.order_number || ''));
+    }
+  }
   let emailed = 0;
   let vipTagged = 0;
   let skipped = 0;
@@ -3803,6 +3992,10 @@ async function executeCustomerRetention(env, shop, state, now) {
     }
     const sent = await sendMail(env, { to: facts.customer_email, subject: draft.subject, text: draft.body });
     if (!sent.ok) {
+      // Transient: throw — the daily mark rolls back and the order
+      // (still inside its one-day window today) is retried by the
+      // next tick. Permanent: alert + skip, as before.
+      throwIfTransientMailFailure(sent, 'L repurchase email');
       await alertOwner(env, state, 'Workflow L — Gmail Send Repurchase Email failed.', `Workflow L — Gmail Send Repurchase Email failed.\nOrder: ${facts.order_number} (${facts.customer_email}).\nCheck the Gmail credential, then re-run the daily branch.`);
       skipped++;
       continue;
@@ -3816,6 +4009,13 @@ async function executeCustomerRetention(env, shop, state, now) {
         body: JSON.stringify({ customer: { id: facts.customer_id_numeric, tags } }),
       });
       if (put.json && put.json.customer) vipTagged++;
+      else if (put.status === 429 || put.status >= 500 || put.status === 0) {
+        // Mail is sent and logged; only the tag failed, transiently.
+        // Queue it for the retry pass at the top of this leg instead
+        // of dropping it (the sentlog guard would otherwise retire
+        // the order forever).
+        await appendSentLog(env, shop, 'L', { kind: 'vip-tag-pending', order_number: facts.order_number, customer_id_numeric: facts.customer_id_numeric, existing_tags: facts.existing_tags || '', status: 'pending', timestamp: new Date(now).toISOString() });
+      }
     }
   }
   return { executed: true, emailed, vipTagged, skipped };
@@ -3885,7 +4085,12 @@ async function ensureDiscountCode(env, shop, { code, percent, days, title }) {
   const d = result && result.data;
   const ready = !!d && ((!!d.discountCodeBasicCreate && !!d.discountCodeBasicCreate.codeDiscountNode && !!d.discountCodeBasicCreate.codeDiscountNode.id && (!d.discountCodeBasicCreate.userErrors || d.discountCodeBasicCreate.userErrors.length === 0)) || (!!d.discountCodeBasicUpdate && !!d.discountCodeBasicUpdate.codeDiscountNode && !!d.discountCodeBasicUpdate.codeDiscountNode.id && (!d.discountCodeBasicUpdate.userErrors || d.discountCodeBasicUpdate.userErrors.length === 0)));
   const errorText = (result && result.error && result.error.message) || d?.discountCodeBasicCreate?.userErrors?.[0]?.message || d?.discountCodeBasicUpdate?.userErrors?.[0]?.message || 'See the n8n execution log.';
-  return { ready, errorText, result };
+  // Transient vs permanent (2026-12-27): no response at all, or an
+  // error body with no data (throttling answers look like that), is
+  // a transport failure the caller should retry; a data-bearing
+  // refusal (userErrors) is Shopify's permanent answer.
+  const transient = !result || (!d && !d?.discountCodeBasicCreate?.userErrors?.length && !d?.discountCodeBasicUpdate?.userErrors?.length);
+  return { ready, errorText, result, transient };
 }
 
 // Code - Build Discount QR, verbatim logic. The HTTP fetch result is
@@ -3998,7 +4203,7 @@ function checkoutFacts(item) {
   const items_summary = line_items.map((li) => (li.title || '') + ' x' + (li.quantity || 1)).join('; ');
   const has_email = !!(item.email && String(item.email).includes('@'));
   const has_items = line_items.length > 0;
-  return { checkout_id: checkoutIdentityOf(item), customer_email: item.email || '', customer_name: (item.customer && item.customer.first_name) || '', items_count: line_items.length, items_summary, checkout_total: item.total_price || '', currency: item.currency || 'USD', checkout_url: item.abandoned_checkout_url || '', abandoned_at: item.updated_at || item.created_at || '', has_email, has_items };
+  return { checkout_id: checkoutIdentityOf(item), customer_email: item.email || '', customer_name: (item.customer && item.customer.first_name) || '', items_count: line_items.length, items_summary, checkout_total: item.total_price || '', currency: item.currency || 'USD', checkout_url: item.abandoned_checkout_url || '', checkout_token: item.token || '', abandoned_at: item.updated_at || item.created_at || '', has_email, has_items };
 }
 
 function parseRecoveryEmails(item, facts) {
@@ -4083,7 +4288,29 @@ async function enqueueCheckoutJob(env, shop, checkout) {
   const facts = checkoutFacts(checkout);
   if (!facts.has_email || !facts.has_items) return { executed: false, reason: 'no-email-or-items', checkoutId: facts.checkout_id };
   const jobs = await readCheckoutJobs(env, shop);
-  if (jobs.some((j) => String(j.checkoutId) === String(facts.checkout_id))) {
+  const existingIdx = jobs.findIndex((j) => String(j.checkoutId) === String(facts.checkout_id));
+  if (existingIdx >= 0) {
+    // A later webhook event for the same checkout can carry fresher
+    // facts than the enrolment event did (the email arrives on
+    // update; the recovery URL can appear once the customer reaches
+    // the information step — and since 2026-12-01 Shopify omits
+    // abandoned_checkout_url from checkout webhooks for apps
+    // without Level-2 protected customer data access, the first
+    // event may have none at all). Merge fresher fields into a job
+    // whose first email has not gone out yet instead of dropping
+    // them on the floor.
+    const existing = jobs[existingIdx];
+    if (existing && existing.stage === 'email1' && existing.facts) {
+      const merged = { ...existing.facts };
+      let changed = false;
+      for (const k of ['customer_email', 'customer_name', 'checkout_url', 'checkout_token', 'items_summary', 'checkout_total', 'currency', 'abandoned_at']) {
+        if (facts[k] && facts[k] !== existing.facts[k]) { merged[k] = facts[k]; changed = true; }
+      }
+      if (changed) {
+        jobs[existingIdx] = { ...existing, facts: merged };
+        await saveCheckoutJobs(env, shop, jobs);
+      }
+    }
     return { executed: false, reason: 'duplicate', checkoutId: facts.checkout_id };
   }
   const job = { checkoutId: facts.checkout_id, facts, stage: 'email1', dueAt: Date.now() + 30 * 60 * 1000, draft: null };
@@ -4116,7 +4343,13 @@ async function checkOrderPlaced(env, shop, facts) {
   const email = String(facts.customer_email || '').trim().toLowerCase();
   if (!email) return false;
   const resp = await shopifyGraphQL(env, shop, ORDERS_BY_EMAIL_QUERY_E, { q: 'email:' + email });
-  const edges = resp?.data?.orders?.edges || [];
+  // A data-less response means the lookup FAILED, not "no order":
+  // answering false here would mail a recovery email for an order
+  // that may already exist. Throw — processCheckoutJobs keeps the
+  // job on any throw, so the question is simply asked again next
+  // tick (fail-closed).
+  if (!resp?.data?.orders) throw new Error('transient checkout order lookup failure (E)');
+  const edges = resp.data.orders.edges || [];
   const sinceMs = Date.parse(facts.abandoned_at || '');
   for (const edge of edges) {
     const node = edge?.node || {};
@@ -4158,6 +4391,20 @@ async function processCheckoutJobs(env, shop, state, now) {
       if (job.stage === 'email1') {
         const placed1 = await checkOrderPlaced(env, shop, job.facts);
         if (placed1) { console.log(`exec E shop=${shop} checkout=${job.checkoutId} outcome=recovered-skip order=${placed1}`); continue; } // recovered — done
+        // Heal a missing recovery URL before drafting: when the
+        // webhook payload carried no abandoned_checkout_url (see
+        // the Level-2 note at checkoutFacts), ask the REST checkouts
+        // endpoint for it by token. Best-effort — if it is still
+        // empty, the email goes out as before (a missing link is
+        // degraded copy, not a lost job).
+        if (!job.facts.checkout_url && job.facts.checkout_token) {
+          const co = await shopifyRest(env, shop, `/admin/api/${ADMIN_API_VERSION}/checkouts/${encodeURIComponent(job.facts.checkout_token)}.json`).catch(() => null);
+          const healed = co && co.json && co.json.checkout && co.json.checkout.abandoned_checkout_url;
+          if (healed) {
+            job.facts = { ...job.facts, checkout_url: healed };
+            console.log(`exec E shop=${shop} checkout=${job.checkoutId} checkout-url-healed`);
+          }
+        }
         const userText = `Customer first name: ${job.facts.customer_name}\nCustomer email: ${job.facts.customer_email}\nCart items: ${job.facts.items_summary}\nCart total: ${job.facts.checkout_total} ${job.facts.currency}\nCheckout URL: ${job.facts.checkout_url}`;
         const draft = await aiOrTemplate(
           env,
@@ -4173,6 +4420,17 @@ async function processCheckoutJobs(env, shop, state, now) {
         // JSON — no AI-failure alert is sent, as in the original.
         const sent = await sendMail(env, { to: job.facts.customer_email, subject: draft.email_1_subject, text: draft.email_1_body });
         if (!sent.ok) {
+          // RUN11's death: a Gmail 429 in one tick permanently
+          // destroyed the job (alert + drop). A transient failure
+          // now keeps the job queued for the next tick — no alert,
+          // because the retry is the remedy and the alert would only
+          // cry wolf. A permanent failure keeps the original
+          // alert + drop.
+          if (isTransientMailFailure(sent)) {
+            console.log(`exec E shop=${shop} checkout=${job.checkoutId} outcome=email1-transient-kept reason=${sent.reason || ''}`);
+            remaining.push(job);
+            continue;
+          }
           await alertOwner(env, state, 'Workflow E — Gmail Send Recovery Email failed.', `Workflow E — Gmail Send Recovery Email failed.\nThe Claude draft was ready but the send returned no message ID.\nCheckout: ${job.facts.customer_email}.\nCheck the Gmail credential and the send-to address, then re-run.`);
           continue; // Recovery Email Sent? false — no day-2 wait, as wired
         }
@@ -4183,10 +4441,14 @@ async function processCheckoutJobs(env, shop, state, now) {
         if (placed2) { console.log(`exec E shop=${shop} checkout=${job.checkoutId} outcome=recovered-skip-2 order=${placed2}`); continue; } // recovered — done
         const sent2 = await sendMail(env, { to: job.facts.customer_email, subject: job.draft.email_2_subject, text: job.draft.email_2_body });
         if (!sent2.ok) {
-          // Adversarial sweep (2026-12-26): this send's result used
-          // to be ignored — a failed day-2 email dropped the job
-          // silently and the log even claimed email2-sent. Mirror
-          // the email-1 failure path: alert the owner, drop the job.
+          // Transient: keep the job at the email2 stage (RUN11 lost
+          // exactly this email to a 429). Permanent: the 2026-12-26
+          // adversarial-sweep behaviour stands — alert + drop.
+          if (isTransientMailFailure(sent2)) {
+            console.log(`exec E shop=${shop} checkout=${job.checkoutId} outcome=email2-transient-kept reason=${sent2.reason || ''}`);
+            remaining.push(job);
+            continue;
+          }
           await alertOwner(env, state, 'Workflow E — Gmail Send Recovery Email failed.', `Workflow E — Gmail Send Recovery Email failed.\nThe day-2 recovery email was ready but the send returned no message ID.\nCheckout: ${job.facts.customer_email}.\nCheck the Gmail credential and the send-to address, then re-run.`);
           console.log(`exec E shop=${shop} checkout=${job.checkoutId} outcome=email2-failed to=${job.facts.customer_email}`);
           continue;
@@ -4510,6 +4772,14 @@ async function executeProductPromo(env, shop, product, state) {
     return { executed: false, reason: 'cap', capError: cap.cap_error };
   }
   const disc = await ensureDiscountCode(env, shop, { code: facts.discount_code, percent: facts.discount_percent, days: facts.discount_days, title: 'New product launch — ' + facts.product_title });
+  // A transient discount failure must not degrade into "promo sent
+  // without a code" — signal it up so the webhook answers 503 and
+  // Shopify redelivers the whole event (find-or-create makes the
+  // retry safe). A permanent refusal keeps the workflow's own
+  // behaviour: alert, and send the promo without a code.
+  if (!disc.ready && disc.transient) {
+    return { executed: false, reason: 'discount-transient', transient: true };
+  }
   let qrFetch = null;
   if (disc.ready) {
     const discount_url = 'https://' + shop + '/discount/' + encodeURIComponent(facts.discount_code);
@@ -4520,6 +4790,7 @@ async function executeProductPromo(env, shop, product, state) {
   const full = buildDiscountQrFields({ base: capped, discountCode: facts.discount_code, discountPercent: facts.discount_percent, discountDays: facts.discount_days, storeDomain: shop, qrFetch });
   const sent = await sendMail(env, { to: facts.owner_email, subject: full.pack.email_subject, text: promoEmailBody(full) });
   if (!sent.ok) {
+    if (isTransientMailFailure(sent)) return { executed: false, reason: sent.reason || 'send-failed', transient: true };
     await alertOwner(env, state, 'Workflow I — Gmail Send Promo Email failed.', `Workflow I — Gmail Send Promo Email failed.\nThe promo pack was ready but the send returned no message ID.\nProduct: ${facts.product_title}.\nCheck the Gmail credential and the owner address in the Set Promo Facts node, then re-run.`);
     return { executed: false, reason: sent.reason || 'send-failed' };
   }
@@ -4741,6 +5012,9 @@ async function executeWeeklyAcquisition(env, shop, state, now) {
   const acq = acquisitionFacts(state);
   if (!acq.owner_email) return { executed: false, reason: 'no-notify-email' };
   const got = await shopifyRest(env, shop, `/admin/api/${ADMIN_API_VERSION}/products/${acq.featured_product_id}.json`);
+  // A transient product-fetch failure (429 / 5xx / no response) is
+  // not "product not found": throw so the week is not consumed.
+  if (got.status === 429 || got.status >= 500 || got.status === 0) throw new Error(`transient product lookup failure (K): status ${got.status}`);
   const product = got.json && got.json.product;
   const found = !!product && !!product.id && !!product.variants && product.variants.length > 0 && parseFloat(product.variants[0].price) > 0;
   if (!found) return { executed: false, reason: 'featured-product-not-found' };
@@ -4784,6 +5058,7 @@ async function executeWeeklyAcquisition(env, shop, state, now) {
     disc = await ensureDiscountCode(env, shop, { code: acq.discount_code, percent: acq.discount_percent, days: acq.discount_days, title: 'Weekly feature — ' + product.title });
   }
   if (!disc || !disc.ready) {
+    if (disc && disc.transient) throw new Error('transient discount failure (K)');
     await alertOwner(env, state, 'Workflow K — Discount Code failed.', `Workflow K — Discount Code create/renew failed.\nError: ${disc ? disc.errorText : 'Discount settings incomplete (code/percent/days not configured).'}\nProduct: ${product.title || ''}.\nNo usable discount code, so no pack was emailed.`);
     return { executed: false, reason: 'discount-failed' };
   }
@@ -4792,6 +5067,11 @@ async function executeWeeklyAcquisition(env, shop, state, now) {
   const full = buildDiscountQrFields({ base: capped, discountCode: acq.discount_code, discountPercent: acq.discount_percent, discountDays: acq.discount_days, storeDomain: shop, qrFetch });
   const sent = await sendMail(env, { to: acq.owner_email, subject: full.pack.email_subject, text: weeklyPackEmailBody(full) });
   if (!sent.ok) {
+    // RUN11 died exactly here: a Gmail 429 in the Monday tick ate
+    // the pack while the leg kept its weekly mark. Transient now
+    // throws (mark rolls back; the week+product sentlog guard above
+    // and the find-or-create discount keep the retry clean).
+    throwIfTransientMailFailure(sent, 'K weekly pack');
     await alertOwner(env, state, 'Workflow K — Gmail Send Weekly Pack failed.', `Workflow K — Gmail Send Weekly Pack failed.\nThe pack and the discount code were ready but the send returned no message ID.\nProduct: ${product.title || ''}.\nCheck the Gmail credential and the owner address in the Set Acquisition Facts node, then re-run.`);
     return { executed: false, reason: sent.reason || 'send-failed' };
   }
@@ -5280,8 +5560,29 @@ async function handleListingIngest(request, env) {
   if (!automationEnabled(state, 'B')) {
     return json({ status: 'failed', batch_id: (body && body.batch_id) ?? null, failure_stage: 'automation_off', failure_reason: 'Workflow B is turned off for this shop.', title: (body && body.title) || '', price: (body && body.price) ?? null, image_count: body && Array.isArray(body.images) ? body.images.length : 0 }, 403);
   }
+  // batch_id idempotency (2026-12-27): the payload contract carries
+  // a batch_id, but until now it was only echoed back — a client
+  // retrying a timed-out ingest created a SECOND product. A batch
+  // that already succeeded replays its stored success receipt
+  // verbatim; only successes are recorded, so a failed batch stays
+  // re-runnable.
+  const batchKey = (body && typeof body.batch_id === 'string' && body.batch_id.trim())
+    ? `listingbatch:${shop}:${body.batch_id.trim()}`
+    : null;
+  if (batchKey) {
+    const prior = await env.OAUTH_STORE.get(batchKey).catch(() => null);
+    if (prior) {
+      try {
+        const replay = JSON.parse(prior);
+        if (replay && replay.status === 'success') return json(replay, 200);
+      } catch { /* fall through and re-run */ }
+    }
+  }
   try {
     const result = await executeListingB(env, shop, state, body || {});
+    if (batchKey && result && result.status === 'success') {
+      await env.OAUTH_STORE.put(batchKey, JSON.stringify(result), { expirationTtl: 7 * 24 * 3600 }).catch(() => {});
+    }
     return json(result, 200);
   } catch (e) {
     console.log(`listing B shop=${shop} error=${String(e?.message ?? e).slice(0, 200)}`);
@@ -5529,7 +5830,13 @@ async function deliverDraftToOwner(env, state, workflowLabel, draft) {
   const to = notifyEmailOf(state);
   if (!to) return { ok: false, transport: 'none', reason: 'no-notify-email' };
   const text = `DRAFT — not sent. Workflow ${workflowLabel} prepared this reply for ${draft.customer_email}; review it and send it from your own mailbox.\n\n${draft.reply_body}`;
-  return sendMail(env, { to, subject: draft.reply_subject, text });
+  const res = await sendMail(env, { to, subject: draft.reply_subject, text });
+  // mailTransient rides the result up to the two entry points: the
+  // Gmail poller must NOT mark the message processed/read on a
+  // transient delivery failure (it used to — the draft was lost and
+  // the customer mail consumed), and the HMAC endpoint answers 503
+  // so its caller retries.
+  return { ...res, mailTransient: (!res.ok && isTransientMailFailure(res)) || undefined };
 }
 
 async function executeOrderStatusLookup(env, shop, state, message) {
@@ -5572,7 +5879,7 @@ async function executeOrderStatusLookup(env, shop, state, message) {
   // Workflow D's "Alert AI Failed" node is dead in the source JSON
   // (defined but never connected) — not sent, as in the original.
   const delivered = await deliverDraftToOwner(env, state, 'D', draft);
-  return { executed: delivered.ok, action: 'draft_created', transport: delivered.transport, reason: delivered.ok ? undefined : delivered.reason };
+  return { executed: delivered.ok, action: 'draft_created', transport: delivered.transport, reason: delivered.ok ? undefined : delivered.reason, mailTransient: delivered.mailTransient };
 }
 
 // ---------------------------------------------------------------------
@@ -5829,7 +6136,14 @@ async function executeSupportTriage(env, shop, state, message) {
     classify = classifySupportKeyword(classifyFacts, policy, categoryKey);
   }
   if (classify.high_risk) {
-    await alertOwner(env, state, 'Workflow C — high-risk email escalated (human needed).', `Workflow C — high-risk support email escalated. Do NOT auto-reply.\nFrom: ${f.customer_email}\nSubject: ${f.customer_subject}\nSummary: ${classify.summary}\nEscalation policy: ${policy.escalation_policy}\nOriginal message:\n${extract.normalized_body}`);
+    const escRes = await alertOwner(env, state, 'Workflow C — high-risk email escalated (human needed).', `Workflow C — high-risk support email escalated. Do NOT auto-reply.\nFrom: ${f.customer_email}\nSubject: ${f.customer_subject}\nSummary: ${classify.summary}\nEscalation policy: ${policy.escalation_policy}\nOriginal message:\n${extract.normalized_body}`);
+    // The escalation alert IS the workflow's effect: if it failed
+    // transiently, reporting executed would retire the message and
+    // the high-risk mail would vanish without a human ever seeing
+    // it. Report not-done so the poller leaves it for the next poll.
+    if (escRes && !escRes.ok && isTransientMailFailure(escRes)) {
+      return { executed: false, action: 'escalated', reason: escRes.reason, mailTransient: true };
+    }
     return { executed: true, action: 'escalated' };
   }
   const draftFacts = { ...f };
@@ -5873,7 +6187,7 @@ async function executeSupportTriage(env, shop, state, message) {
     finalDraft = { ...draft, reply_subject: qa.reply_subject, reply_body: qa.reply_body, order_found: qa.order_found };
   }
   const delivered = await deliverDraftToOwner(env, state, 'C', finalDraft);
-  return { executed: delivered.ok, action: 'draft_created', transport: delivered.transport, reason: delivered.ok ? undefined : delivered.reason };
+  return { executed: delivered.ok, action: 'draft_created', transport: delivered.transport, reason: delivered.ok ? undefined : delivered.reason, mailTransient: delivered.mailTransient };
 }
 
 // ---------------------------------------------------------------------
@@ -6089,7 +6403,7 @@ export async function pollStoreInbox(env, onlyShop = '', excludeShop = '') {
               if (r) {
                 details.push({ shop, id: ref.id, workflow: wf, executed: r.executed === true, ...(r.reason ? { reason: r.reason } : {}) });
               }
-              if (!r || r.ok === false) allDone = false;
+              if (!r || r.ok === false || r.mailTransient) allDone = false;
               else {
                 proc[wf] = Date.now();
                 await env.OAUTH_STORE.put(procKey, JSON.stringify(proc), { expirationTtl: 7 * 24 * 3600 });
@@ -6151,6 +6465,9 @@ async function handleInboundEmail(request, env) {
     const result = await runInboundEmailWorkflow(env, shop, workflow, message);
     if (result && result.code === 'SHOP_NOT_INSTALLED') {
       return json({ ok: false, code: 'SHOP_NOT_INSTALLED' }, 404);
+    }
+    if (result && result.mailTransient) {
+      return json({ ...result, ok: false, code: 'MAIL_TRANSIENT' }, 503);
     }
     return json(result, 200);
   } catch (e) {
