@@ -4187,7 +4187,11 @@ function checkoutIdentityOf(item) {
   if (!item || typeof item !== 'object') return '';
   if (item.id !== undefined && item.id !== null && String(item.id) !== '') return String(item.id);
   const url = String(item.abandoned_checkout_url || '');
-  const m = url.match(/\/checkouts\/([^/?#]+)/);
+  // Legacy URLs are /checkouts/{token}/…; current checkouts use
+  // /checkouts/ac/{token}/… (or /cn/…). Without the prefix skip the
+  // regex captured the literal 'ac' as the token and every such
+  // checkout collapsed onto one identity.
+  const m = url.match(/\/checkouts\/(?:ac\/|cn\/)?([^/?#]+)/);
   if (m) return 'tok:' + m[1];
   if (item.token) return 'tok:' + String(item.token);
   if (item.cart_token) return 'cart:' + String(item.cart_token);
@@ -4364,6 +4368,116 @@ async function checkOrderPlaced(env, shop, facts) {
   return false;
 }
 
+// ---------------------------------------------------------------------
+// E recovery-URL heal (FIX-E-LINK, 2026-12-27).
+//
+// Why this exists: Shopify's developer changelog of 2026-11-19
+// ("abandonedCheckoutUrl now requires level 2 protected customer data
+// access") — from 2026-12-01 a PUBLIC app that is not approved for
+// all four Level-2 protected customer fields (name, email, phone,
+// address) no longer receives the recovery URL anywhere: it is left
+// out of checkouts/create|update webhook payloads and out of REST
+// responses, with no error. "The same rules apply on development
+// stores" — there is no dev-store exemption; the only dev-store
+// relief is that an app installed only on dev stores may use the
+// data as soon as it SAVES its access request. This app has not been
+// approved, so its webhook payloads provably arrive without
+// abandoned_checkout_url (RUN12: the URL existed in the shop admin
+// the whole time; both delivered recovery mails went out link-less).
+//
+// The previous heal called GET /checkouts/{token}.json — the REST
+// *Checkout* resource: deprecated since API 2024-07, shut down with
+// the rest of the Checkout APIs on 2025-04-01 (the migration guide
+// exempts only the Abandoned checkouts resource), and gated on the
+// `checkouts` access scope, which this app has never held (its
+// scopes are the read_*/write_* set in shopify.app.toml). It could
+// never have succeeded, and because the call was wrapped in
+// .catch(() => null) with no status check and no log, it failed
+// silently on every single job.
+//
+// The channel used here is the surviving Abandoned checkouts
+// resource: GET /checkouts.json (requires read_orders, which the app
+// holds). Its objects carry the checkout `token`, so the match is
+// exact — no content guessing. (The GraphQL AbandonedCheckout object
+// was rejected as the heal channel: it exposes no token field and
+// its search syntax has no token filter, so a lookup would have to
+// content-match on email/items/total; and without Level-2 approval
+// selecting abandonedCheckoutUrl fails the whole query with
+// ACCESS_DENIED, which is loud but yields nothing the REST list
+// doesn't diagnose more precisely.)
+//
+// Outcomes (every one is logged by the caller — nothing is silent):
+//   ok         — URL found; proceed.
+//   completed  — the checkout was completed meanwhile; drop the job
+//                as recovered.
+//   withheld   — PERMANENT: our checkout is in the list, still open,
+//                but the abandoned_checkout_url key is absent — the
+//                Level-2 gate. Retrying can never fix this; only the
+//                owner's data-access request can.
+//   gone       — PERMANENT: the list endpoint itself answered 404.
+//   access     — PERMANENT: 401/403 (token/scope problem).
+//   not-found  — no token match inside the look-back window; the
+//                record can lag the webhook, so the job is kept.
+//   transient  — no response / 429 / 5xx / unparseable body; the job
+//                is kept for the next tick.
+//   no-token   — the payload carried no token at all, so no lookup
+//                is possible (never observed in production payloads).
+//                Per the 2026-12-27 adjudication it follows the
+//                permanent discipline at the caller: alert + drop,
+//                never a degraded link-less send.
+async function healCheckoutUrl(env, shop, facts) {
+  const token = String((facts && facts.checkout_token) || '');
+  if (!token) return { outcome: 'no-token' };
+  const abandonedMs = Date.parse((facts && facts.abandoned_at) || '');
+  const params = new URLSearchParams({ status: 'open', limit: '250' });
+  if (Number.isFinite(abandonedMs)) {
+    params.set('created_at_min', new Date(abandonedMs - 7 * 24 * 60 * 60 * 1000).toISOString());
+    params.set('created_at_max', new Date(abandonedMs + 24 * 60 * 60 * 1000).toISOString());
+  }
+  let sinceId = '';
+  for (let page = 0; page < 4; page++) {
+    const p = new URLSearchParams(params);
+    if (sinceId) p.set('since_id', sinceId);
+    let res;
+    try {
+      res = await shopifyRest(env, shop, `/admin/api/${ADMIN_API_VERSION}/checkouts.json?${p.toString()}`);
+    } catch {
+      // shopifyRest does not catch fetch-level rejections (network
+      // down, DNS, reset): that is a transient transport failure,
+      // classified here so the caller logs it as a heal outcome
+      // instead of a bare job error.
+      return { outcome: 'transient', reason: 'fetch-throw' };
+    }
+    if (!res || !res.status) return { outcome: 'transient', reason: 'no-response' };
+    if (res.status === 429 || res.status >= 500) return { outcome: 'transient', reason: 'http-' + res.status };
+    if (res.status === 404) return { outcome: 'permanent', kind: 'gone', reason: 'http-404' };
+    if (res.status < 200 || res.status >= 300) return { outcome: 'permanent', kind: 'access', reason: 'http-' + res.status };
+    const list = res.json && Array.isArray(res.json.checkouts) ? res.json.checkouts : null;
+    if (!list) return { outcome: 'transient', reason: 'bad-body' };
+    for (const co of list) {
+      if (!co || String(co.token || '') !== token) continue;
+      if (co.completed_at) return { outcome: 'completed' };
+      const url = String(co.abandoned_checkout_url || '');
+      if (url) return { outcome: 'ok', url };
+      return { outcome: 'permanent', kind: 'withheld' };
+    }
+    if (list.length < 250) break;
+    const last = list[list.length - 1];
+    if (!last || !last.id) break;
+    sinceId = String(last.id);
+  }
+  return { outcome: 'not-found' };
+}
+
+async function alertCheckoutUrlBlocked(env, state, job, stage, heal) {
+  const why = heal.kind === 'withheld'
+    ? 'Shopify is withholding the recovery URL from this app: since 2026-12-01, abandoned_checkout_url is removed from webhook payloads and REST responses until the app is approved for all four Level-2 protected customer data fields (name, email, phone, address). To restore cart recovery, request access in the Dev Dashboard (Settings > Access requests > Protected customer data) and complete the data protection review; this workflow then resumes on its own.'
+    : heal.outcome === 'no-token'
+      ? 'The checkout webhook payload carried no checkout token, so Shopify cannot be queried for the recovery URL.'
+      : `The recovery URL could not be fetched from Shopify (heal outcome: ${heal.kind || heal.outcome}${heal.reason ? ', ' + heal.reason : ''}).`;
+  await alertOwner(env, state, 'Workflow E — checkout recovery URL unavailable.', `Workflow E — checkout recovery URL unavailable.\n${why}\nThe ${stage} recovery email for ${job.facts.customer_email} was NOT sent: a recovery email without its checkout link is a broken email, so the job was dropped instead of being mailed link-less.\nCheckout: ${job.checkoutId}.`);
+}
+
 async function processCheckoutJobs(env, shop, state, now) {
   const jobs = await readCheckoutJobs(env, shop);
   if (jobs.length === 0) return { processed: 0 };
@@ -4391,18 +4505,34 @@ async function processCheckoutJobs(env, shop, state, now) {
       if (job.stage === 'email1') {
         const placed1 = await checkOrderPlaced(env, shop, job.facts);
         if (placed1) { console.log(`exec E shop=${shop} checkout=${job.checkoutId} outcome=recovered-skip order=${placed1}`); continue; } // recovered — done
-        // Heal a missing recovery URL before drafting: when the
-        // webhook payload carried no abandoned_checkout_url (see
-        // the Level-2 note at checkoutFacts), ask the REST checkouts
-        // endpoint for it by token. Best-effort — if it is still
-        // empty, the email goes out as before (a missing link is
-        // degraded copy, not a lost job).
-        if (!job.facts.checkout_url && job.facts.checkout_token) {
-          const co = await shopifyRest(env, shop, `/admin/api/${ADMIN_API_VERSION}/checkouts/${encodeURIComponent(job.facts.checkout_token)}.json`).catch(() => null);
-          const healed = co && co.json && co.json.checkout && co.json.checkout.abandoned_checkout_url;
-          if (healed) {
-            job.facts = { ...job.facts, checkout_url: healed };
+        // Resolve the recovery URL before drafting (FIX-E-LINK,
+        // 2026-12-27): this app's checkout webhooks no longer carry
+        // abandoned_checkout_url, so the URL usually has to be
+        // healed from the Abandoned checkouts resource by token —
+        // see healCheckoutUrl for the platform evidence. A recovery
+        // email WITHOUT the link is a broken email and is never
+        // sent: a transient heal failure keeps the job for the next
+        // tick; a permanent one alerts the owner and drops the job —
+        // loudly, never silently. A payload with no token at all
+        // follows the same permanent discipline (2026-12-27
+        // adjudication): no lookup is possible, so the owner is
+        // alerted and the job is dropped — never a link-less send.
+        if (!job.facts.checkout_url) {
+          const heal = await healCheckoutUrl(env, shop, job.facts);
+          if (heal.outcome === 'ok') {
+            job.facts = { ...job.facts, checkout_url: heal.url };
             console.log(`exec E shop=${shop} checkout=${job.checkoutId} checkout-url-healed`);
+          } else if (heal.outcome === 'completed') {
+            console.log(`exec E shop=${shop} checkout=${job.checkoutId} outcome=recovered-skip-heal`);
+            continue;
+          } else if (heal.outcome === 'transient' || heal.outcome === 'not-found') {
+            console.log(`exec E shop=${shop} checkout=${job.checkoutId} outcome=email1-heal-kept heal=${heal.outcome} reason=${heal.reason || ''}`);
+            remaining.push(job);
+            continue;
+          } else if (heal.outcome === 'permanent' || heal.outcome === 'no-token') {
+            await alertCheckoutUrlBlocked(env, state, job, 'first', heal);
+            console.log(`exec E shop=${shop} checkout=${job.checkoutId} outcome=email1-blocked-no-url heal=${heal.kind || heal.outcome || ''} reason=${heal.reason || ''}`);
+            continue;
           }
         }
         const userText = `Customer first name: ${job.facts.customer_name}\nCustomer email: ${job.facts.customer_email}\nCart items: ${job.facts.items_summary}\nCart total: ${job.facts.checkout_total} ${job.facts.currency}\nCheckout URL: ${job.facts.checkout_url}`;
@@ -4439,7 +4569,49 @@ async function processCheckoutJobs(env, shop, state, now) {
       } else if (job.stage === 'email2') {
         const placed2 = await checkOrderPlaced(env, shop, job.facts);
         if (placed2) { console.log(`exec E shop=${shop} checkout=${job.checkoutId} outcome=recovered-skip-2 order=${placed2}`); continue; } // recovered — done
-        const sent2 = await sendMail(env, { to: job.facts.customer_email, subject: job.draft.email_2_subject, text: job.draft.email_2_body });
+        // Re-resolve the recovery URL before sending (FIX-E-LINK,
+        // 2026-12-27). The stored draft was written at email1 time
+        // and may predate a healed URL — jobs enrolled before the
+        // heal fix carry link-less drafts, and mailing one is the
+        // exact defect being fixed. If the draft already carries
+        // the URL it goes out as-is; if the URL is only obtainable
+        // now, the day-2 copy is rebuilt from the template with the
+        // healed facts so the link is really in the mail; if it
+        // still cannot be obtained, email1's discipline applies
+        // (transient / not-found keeps the job, permanent alerts the
+        // owner and drops it — never a link-less send). The no-token
+        // edge follows that same permanent discipline: alert the
+        // owner and drop the job instead of sending its stored
+        // link-less draft.
+        const draft0 = job.draft || {};
+        let e2Subject = draft0.email_2_subject;
+        let e2Body = draft0.email_2_body;
+        const draftHasUrl = !!(job.facts.checkout_url && String(e2Body || '').includes(job.facts.checkout_url));
+        if (!draftHasUrl) {
+          const heal = job.facts.checkout_url ? { outcome: 'ok', url: job.facts.checkout_url } : await healCheckoutUrl(env, shop, job.facts);
+          if (heal.outcome === 'ok') {
+            if (heal.url !== job.facts.checkout_url) job.facts = { ...job.facts, checkout_url: heal.url };
+            if (!String(e2Body || '').includes(heal.url)) {
+              const rebuilt = buildRecoveryEmailsFromTemplate(null, job.facts, state);
+              e2Subject = rebuilt.email_2_subject;
+              e2Body = rebuilt.email_2_body;
+              job.draft = { email_2_subject: e2Subject, email_2_body: e2Body };
+              console.log(`exec E shop=${shop} checkout=${job.checkoutId} outcome=email2-draft-rebuilt-with-url`);
+            }
+          } else if (heal.outcome === 'completed') {
+            console.log(`exec E shop=${shop} checkout=${job.checkoutId} outcome=recovered-skip-heal-2`);
+            continue;
+          } else if (heal.outcome === 'transient' || heal.outcome === 'not-found') {
+            console.log(`exec E shop=${shop} checkout=${job.checkoutId} outcome=email2-heal-kept heal=${heal.outcome} reason=${heal.reason || ''}`);
+            remaining.push(job);
+            continue;
+          } else if (heal.outcome === 'permanent' || heal.outcome === 'no-token') {
+            await alertCheckoutUrlBlocked(env, state, job, 'second', heal);
+            console.log(`exec E shop=${shop} checkout=${job.checkoutId} outcome=email2-blocked-no-url heal=${heal.kind || heal.outcome || ''} reason=${heal.reason || ''}`);
+            continue;
+          }
+        }
+        const sent2 = await sendMail(env, { to: job.facts.customer_email, subject: e2Subject, text: e2Body });
         if (!sent2.ok) {
           // Transient: keep the job at the email2 stage (RUN11 lost
           // exactly this email to a 429). Permanent: the 2026-12-26
