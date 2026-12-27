@@ -6278,18 +6278,27 @@ const TICK_ROUND_DEFAULT_TTL_MS = 6 * 60 * 60 * 1000;
 
 // A shop may only ever be round-registered — and thereby skipped
 // by the production scheduler — when Shopify's own record says it
-// is a development/test store. The plan is read server-side with
-// the shop's stored access token at round-open time; a paid-plan
-// shop can never be shielded, whatever the request claims.
-const DEV_PLAN_NAMES = new Set(['partner_test', 'affiliate', 'staff']);
-async function getShopPlan(env, shop) {
+// is a development/test store. The flag below is read server-side
+// with the shop's stored access token at round-open time; a real
+// merchant shop can never be shielded, whatever the request claims.
+// Eligibility is read from Shopify's own ShopPlan.partnerDevelopment
+// flag — the definitive development-store marker. plan_name /
+// publicDisplayName only name the BILLING plan: since the Dev
+// Dashboard lets partners create development stores on any plan,
+// a dev store legitimately reports plan_name "basic" (observed live
+// 2026-12-27 on handsoff-run10-1227, which a plan-name whitelist
+// wrongly rejected), while a real merchant store on Basic must stay
+// ineligible. Name-based checks cannot separate those two; this
+// flag can. Any failure or ambiguity fails closed.
+const SHOP_PLAN_DEV_QUERY = 'query ShopPlanDev { shop { plan { partnerDevelopment publicDisplayName } } }';
+async function getShopDevFlag(env, shop) {
   try {
-    const res = await shopifyAdminFetch(env, shop, `/admin/api/${ADMIN_API_VERSION}/shop.json`, { method: 'GET' });
-    if (!res || !res.ok) return '';
-    const got = await res.json().catch(() => null);
-    return String(got?.shop?.plan_name || '');
+    const got = await shopifyGraphQL(env, shop, SHOP_PLAN_DEV_QUERY);
+    const plan = got?.data?.shop?.plan;
+    if (!plan || typeof plan.partnerDevelopment !== 'boolean') return null;
+    return { dev: plan.partnerDevelopment, plan: String(plan.publicDisplayName || '') };
   } catch {
-    return '';
+    return null;
   }
 }
 
@@ -6317,8 +6326,8 @@ async function handleTickRound(request, env) {
     if (!shop) return json({ ok: false, code: 'SIM_SHOP_REQUIRED' }, 400);
     const installed = await listInstalledShops(env);
     if (!installed.includes(shop)) return json({ ok: false, code: 'SIM_SHOP_NOT_INSTALLED' }, 400);
-    const plan = await getShopPlan(env, shop);
-    if (!DEV_PLAN_NAMES.has(plan)) return json({ ok: false, code: 'SIM_SHOP_NOT_TEST_ELIGIBLE', plan: plan || 'unknown' }, 400);
+    const flag = await getShopDevFlag(env, shop);
+    if (!flag || flag.dev !== true) return json({ ok: false, code: 'SIM_SHOP_NOT_TEST_ELIGIBLE', plan: flag?.plan || 'unknown' }, 400);
     const ttlMs = Number.isFinite(body.ttlMs) ? Number(body.ttlMs) : TICK_ROUND_DEFAULT_TTL_MS;
     const rec = { round, shop, status: 'active', openedAt: Date.now(), expiresAt: Date.now() + ttlMs, openedBy: typeof body.by === 'string' ? body.by.slice(0, 80) : '' };
     await env.OAUTH_STORE.put(TICK_ROUND_KEY, JSON.stringify(rec));
